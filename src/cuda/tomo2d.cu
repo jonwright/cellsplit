@@ -1,5 +1,5 @@
 /* CUDA forward / back for cellsplit/tomo2d.h. plan, bounds, lost, nnz, csr, csc are the CPU code
- * of src/scalar_inc/tomo2d.c (forward and back renamed cpu_*, see the Makefile). The weights are
+ * of src/scalar_inc/tomo2d.c (forward and back renamed cpu_*, see the Makefile; the CPU operators are unused). The weights are
  * the oracle's integer arithmetic, so results are bit-identical to the CPU.
  * forward: one thread per matrix row, gathers over the voxels of its strip, one int64 register.
  * back: one thread per voxel, loops over the angles, one int64 register. No atomics. */
@@ -13,7 +13,7 @@
 #define FSLOT 16
 enum { H_MAGIC, H_N0, H_N1, H_KIND, H_G, H_W, H_GRID, H_NANGLE, H_NDET, H_NROW,
        H_NACTIVE, H_DW, H_OFFF, H_OFFM, H_LEN };
-enum { F_CQ, F_SQ, F_R, F_r, F_MN, F_MX, F_RMN, F_RMX, F_HMX, F_SPAN, F_E0 };
+enum { F_CQ, F_SQ, F_R, F_r, F_MN, F_MX, F_RMN, F_RMX, F_HMX, F_SPAN, F_E0, F_RJ };
 
 struct Pd {                      /* kernel parameters */
     int n0, n1, G, W, K, ndet, nangle;
@@ -31,17 +31,20 @@ extern "C" { double cs_cuda_last_kernel_ms = 0, cs_cuda_last_prep_ms = 0; }
 struct Fc {
     int64_t Cq, Sq, E0;
     int32_t R, r;
-    uint32_t mn, RMNl, RMNh, RMXl, RMXh, HMX;
+    uint32_t mn, RMNl, RMNh, RMXl, RMXh, HMX, mx2, RJl, RJh;  /* JOSEPH: mx2 = 2 mx, RJ = (RJh:RJl) < 2^(W+3) */
 };
 
+/* JOSEPH: the hat half-width mx takes the place of R (bin range and walk limits) */
+template <int KIND>
 __device__ __forceinline__ Fc getf(const Pd &p, int a)
 {
     const int64_t *s = p.fr + (size_t)FSLOT * a;
     Fc f;
     int64_t rmn = s[F_RMN], rmx = s[F_RMX];
-    f.Cq = s[F_CQ]; f.Sq = s[F_SQ]; f.R = (int32_t)s[F_R]; f.r = (int32_t)s[F_r]; f.E0 = s[F_E0];
+    f.Cq = s[F_CQ]; f.Sq = s[F_SQ]; f.R = (int32_t)(KIND == CS_JOSEPH ? s[F_MX] : s[F_R]); f.r = (int32_t)s[F_r]; f.E0 = s[F_E0];
     f.mn = (uint32_t)s[F_MN]; f.HMX = (uint32_t)s[F_HMX];
     f.RMNl = (uint32_t)rmn; f.RMNh = (uint32_t)(rmn >> 32);
+    f.mx2 = (uint32_t)(2 * s[F_MX]); f.RJl = (uint32_t)s[F_RJ]; f.RJh = (uint32_t)(s[F_RJ] >> 32);
     f.RMXl = (uint32_t)rmx; f.RMXh = (uint32_t)(rmx >> 32);
     return f;
 }
@@ -97,6 +100,11 @@ __device__ __forceinline__ int64_t wgt(const Pd &p, const Fc &f, int32_t u0)
     int32_t u1 = u0 + p.DW32;
     if (KIND == CS_STRIP) return phi<SM>(p, f, u1) - phi<SM>(p, f, u0);
     if (KIND == CS_LINE) return chv<SM>(p, f, u0 + u1);
+    if (KIND == CS_JOSEPH) {          /* hat of half-width mx at the bin centre, doubled offset */
+        int32_t s2 = u0 + u1;
+        uint32_t a = (uint32_t)(s2 < 0 ? -s2 : s2);
+        return a < f.mx2 ? (int64_t)(mulA<false>(f.mx2 - a, f.RJl, f.RJh) >> (p.K + 1)) : 0;
+    }
     return (u0 <= 0 && 0 < u1) ? ((int64_t)1 << p.W) : 0;
 }
 
@@ -134,7 +142,7 @@ __global__ void prep_kernel(int n0, int n1, const int32_t *x, const uint8_t *mas
 template <int KIND, bool SM>
 __device__ __forceinline__ void fwd_body(const Pd &p, int a, int k, const int32_t *x, const int32_t *xT, int64_t *y)
 {
-    Fc f = getf(p, a);
+    Fc f = getf<KIND>(p, a);
     int64_t e0 = f.E0 + (int64_t)k * p.DW, lo = e0 - f.R, hi = e0 + p.DW + f.R, sum = 0;
     bool rows = llabs(f.Cq) >= llabs(f.Sq);
     int64_t A = rows ? llabs(f.Cq) : llabs(f.Sq), T0;
@@ -245,7 +253,7 @@ __global__ void back_kernel(Pd p, const int32_t *y, int64_t *x)
         int na = p.nangle - a0 < AC ? p.nangle - a0 : AC;
         __syncthreads();
         if (tid < na) {
-            Fc g = getf(p, a0 + tid);
+            Fc g = getf<KIND>(p, a0 + tid);
             int64_t Tb = X2b * g.Cq + Y2b * g.Sq;
             fs[tid] = g; xas[tid] = Tb - g.R - g.E0; e0t[tid] = (int32_t)(g.E0 - Tb);
         }
@@ -336,12 +344,14 @@ static int run(const int64_t *plan, const void *in, void *out, int fwd)
         if (h.ndet < 32) fg = dim3((unsigned)(((int64_t)h.nangle * h.ndet + FBS - 1) / FBS), 1);
         if (h.kind == CS_STRIP) fwd_kernel<CS_STRIP><<<fg, FBS>>>(p, dxm, dxT, dout);
         else if (h.kind == CS_LINE) fwd_kernel<CS_LINE><<<fg, FBS>>>(p, dxm, dxT, dout);
+        else if (h.kind == CS_JOSEPH) fwd_kernel<CS_JOSEPH><<<fg, FBS>>>(p, dxm, dxT, dout);
         else fwd_kernel<CS_NEAREST><<<fg, FBS>>>(p, dxm, dxT, dout);
     } else {
         dim3 bg((h.n1 + BX - 1) / BX, (h.n0 + BY - 1) / BY), bb(BX, BY);
         cudaEventRecord(e2);
         if (h.kind == CS_STRIP) back_kernel<CS_STRIP><<<bg, bb>>>(p, din, dout);
         else if (h.kind == CS_LINE) back_kernel<CS_LINE><<<bg, bb>>>(p, din, dout);
+        else if (h.kind == CS_JOSEPH) back_kernel<CS_JOSEPH><<<bg, bb>>>(p, din, dout);
         else back_kernel<CS_NEAREST><<<bg, bb>>>(p, din, dout);
     }
     cudaEventRecord(e1);
@@ -358,11 +368,10 @@ done:
     return ret;
 }
 
-extern "C" int cs_cpu_forward(const int64_t *plan, const int32_t *x, int64_t *y, int nthreads);
-extern "C" int cs_cpu_back(const int64_t *plan, const int32_t *y, int64_t *x, int nthreads);
-
-/* the kernels hold positions relative to a voxel centre in int32 and need G <= 31: true unless the
- * strip is very wide; otherwise the (bit-identical) CPU code runs */
+/* The kernels hold positions relative to a voxel centre in int32. Supported (else CS_ERR_UNSUPPORTED,
+ * nothing is run and the outputs are not touched): G <= 28, DW > 1 (DW is the bin width in 2^-G units),
+ * and DW + 64 Rmax < 2^31, where Rmax = max over angles of R = |Cq| + |Sq| (STRIP, LINE, NEAREST) or of
+ * the hat half-width mx = 2 max(|Cq|, |Sq|) (JOSEPH): this bounds the int32 offsets and their steps. */
 static int fits32(const int64_t *plan)
 {
     Host h;
@@ -371,19 +380,25 @@ static int fits32(const int64_t *plan)
     int a;
     if (hload(plan, &h)) return 1;
     fr = plan + plan[H_OFFF];
-    for (a = 0; a < h.nangle; a++)
-        if (fr[(size_t)FSLOT * a + F_R] > rmax) rmax = fr[(size_t)FSLOT * a + F_R];
+    for (a = 0; a < h.nangle; a++) {
+        int64_t R = fr[(size_t)FSLOT * a + (h.kind == CS_JOSEPH ? F_MX : F_R)];
+        if (R > rmax) rmax = R;
+    }
     return h.G <= 28 && h.DW > 1 && h.DW + 64 * rmax < ((int64_t)1 << 31);
 }
 
 extern "C" int cs_tomo2d_forward(const int64_t *plan, const int32_t *x, int64_t *y, int nthreads)
 {
-    if (!fits32(plan)) return cs_cpu_forward(plan, x, y, nthreads);
+    (void)nthreads;
+    if (plan == NULL || plan[H_MAGIC] != MAGIC) return CS_ERR_ARG;
+    if (!fits32(plan)) return CS_ERR_UNSUPPORTED;
     return run(plan, x, y, 1);
 }
 
 extern "C" int cs_tomo2d_back(const int64_t *plan, const int32_t *y, int64_t *x, int nthreads)
 {
-    if (!fits32(plan)) return cs_cpu_back(plan, y, x, nthreads);
+    (void)nthreads;
+    if (plan == NULL || plan[H_MAGIC] != MAGIC) return CS_ERR_ARG;
+    if (!fits32(plan)) return CS_ERR_UNSUPPORTED;
     return run(plan, y, x, 0);
 }

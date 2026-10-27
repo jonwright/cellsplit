@@ -15,7 +15,7 @@
 enum { H_MAGIC, H_N0, H_N1, H_KIND, H_G, H_W, H_GRID, H_NANGLE, H_NDET, H_NROW,
        H_NACTIVE, H_DW, H_OFFF, H_OFFM, H_LEN };
 /* frame slot words */
-enum { F_CQ, F_SQ, F_R, F_r, F_MN, F_MX, F_RMN, F_RMX, F_HMX, F_SPAN, F_E0 };
+enum { F_CQ, F_SQ, F_R, F_r, F_MN, F_MX, F_RMN, F_RMX, F_HMX, F_SPAN, F_E0, F_RJ };
 
 typedef struct {
     int n0, n1, kind, G, W, K, grid, nangle, ndet, nrow;
@@ -25,7 +25,7 @@ typedef struct {
 } P;
 
 typedef struct {
-    int64_t Cq, Sq, R, r, mn, mx, RMN, RMX, HMX, span, E0;
+    int64_t Cq, Sq, R, r, mn, mx, RMN, RMX, HMX, span, E0, RJ;
 } Fr;
 
 size_t cs_tomo2d_plan_len(int n0, int n1, int nangle, int nrow)
@@ -53,13 +53,13 @@ static void getfr(const P *p, int a, Fr *f)
     const int64_t *s = p->fr + (size_t)FSLOT * a;
     f->Cq = s[F_CQ]; f->Sq = s[F_SQ]; f->R = s[F_R]; f->r = s[F_r];
     f->mn = s[F_MN]; f->mx = s[F_MX]; f->RMN = s[F_RMN]; f->RMX = s[F_RMX];
-    f->HMX = s[F_HMX]; f->span = s[F_SPAN]; f->E0 = s[F_E0];
+    f->HMX = s[F_HMX]; f->span = s[F_SPAN]; f->E0 = s[F_E0]; f->RJ = s[F_RJ];
 }
 
 static int check_args(int n0, int n1, const void *mask_unused, int kind, int G, int W)
 {
     (void)mask_unused;
-    if (n0 < 1 || n1 < 1 || kind < CS_STRIP || kind > CS_NEAREST) return CS_ERR_ARG;
+    if (n0 < 1 || n1 < 1 || kind < CS_STRIP || kind > CS_JOSEPH) return CS_ERR_ARG;
     if (G < 8 || W < 8 || W > 30 || G + W > 56) return CS_ERR_ARG;
     return 0;
 }
@@ -127,6 +127,10 @@ static int64_t weight(const P *p, const Fr *f, int64_t t, int64_t k)
     case CS_LINE:
         s = e0 + e1 - 2 * t;
         return (s % 2 == 0) ? chord(p, f, s / 2) : chord2(p, f, s);
+    case CS_JOSEPH:
+        s = e0 + e1 - 2 * t;
+        if (s < 0) s = -s;
+        return s < 2 * f->mx ? ((2 * f->mx - s) * f->RJ) >> (p->K + 1) : 0;
     default:
         return (e0 <= t && t < e1) ? ((int64_t)1 << p->W) : 0;
     }
@@ -139,6 +143,9 @@ static void krange(const P *p, const Fr *f, int64_t t, int64_t *k0, int64_t *k1)
     if (!p->grid) { *k0 = 0; *k1 = 1; return; }
     if (p->kind == CS_NEAREST) {
         a = floordiv(t - f->E0, p->DW); b = a + 1;
+    } else if (p->kind == CS_JOSEPH) {
+        /* centre within mx of t: bins floor((t - mx - E0) / DW) .. floor((t + mx - E0) / DW) */
+        a = floordiv(t - f->mx - f->E0, p->DW); b = floordiv(t + f->mx - f->E0, p->DW) + 1;
     } else {
         a = floordiv(t - f->R - f->E0, p->DW); b = a + f->span + 1;
     }
@@ -195,6 +202,8 @@ static int make_plan(int64_t *plan, size_t plan_len, int n0, int n1, const uint8
         s[F_RMN] = s[F_MN] ? one / s[F_MN] : 0;
         s[F_RMX] = one / s[F_MX];
         s[F_HMX] = ((int64_t)1 << (G + W)) / s[F_MX];
+        /* RJ = 2^(W+K+G) // mx^2, needs up to 106 bits */
+        s[F_RJ] = (int64_t)(((unsigned __int128)1 << (W + K + G)) / ((unsigned __int128)s[F_MX] * (unsigned __int128)s[F_MX]));
         s[F_SPAN] = 2 * s[F_R] / DW + 2;
         s[F_E0] = grid ? E0 : llround((dty[a] - width / 2) * ldexp(1.0, G));
     }
@@ -572,7 +581,7 @@ int cs_tomo2d_forward(const int64_t *plan, const int32_t *x, int64_t *y, int nth
     if (err) return err;
     if (x == NULL || y == NULL) return CS_ERR_ARG;
     nbmax = max_nb(&p);
-    if (nbmax > NBMAX) return forward_ref(plan, x, y, nthreads);
+    if (p.kind == CS_JOSEPH || nbmax > NBMAX) return forward_ref(plan, x, y, nthreads);
     isa = choose_isa(&p);
     cs_tomo2d_bounds(plan, bnd);
     nv = (int64_t)p.n0 * p.n1;
@@ -627,7 +636,7 @@ int cs_tomo2d_back(const int64_t *plan, const int32_t *y, int64_t *x, int nthrea
     if (err) return err;
     if (x == NULL || y == NULL) return CS_ERR_ARG;
     nbmax = max_nb(&p);
-    if (nbmax > NBMAX) return back_ref(plan, y, x, nthreads);
+    if (p.kind == CS_JOSEPH || nbmax > NBMAX) return back_ref(plan, y, x, nthreads);
     isa = choose_isa(&p);
     cs_tomo2d_bounds(plan, bnd);
     for (i = 0; i < p.nrow; i++) {

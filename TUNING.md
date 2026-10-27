@@ -106,3 +106,24 @@ phi is ~40% of strip time. Scales worse than ASTRA from 1024 to 2048 (8x vs
 
 Trajectory (N = 1024, 1e6 random frames): back takes 2.2 s because each voxel
 thread loops over all frames; needs the frame index by omega (MATH.md 9).
+
+## Round 5: JOSEPH kernel; CUDA without CPU fallback
+
+JOSEPH in all libraries, bit-exact. CUDA returns CS_ERR_UNSUPPORTED where
+its int32 positions could overflow (G <= 28, DW > 1, DW + 64 Rmax < 2^31
+required). Like-for-like with ASTRA CUDA's interpolating projector, kernel
+seconds, best of 5, angles = ndet = N, G = W = 24:
+
+| N | dir | joseph | ASTRA CUDA | ratio |
+|---|---|---|---|---|
+| 512 | fwd | 0.0010 | 0.0006 | 1.7 |
+| 512 | back | 0.0007 | 0.0006 | 1.2 |
+| 1024 | fwd | 0.0063 | 0.0017 | 3.7 |
+| 1024 | back | 0.0049 | 0.0018 | 2.7 |
+| 2048 | fwd | 0.0473 | 0.0088 | 5.4 |
+| 2048 | back | 0.0381 | 0.0092 | 4.1 |
+
+So most of the gap to ASTRA is our implementation, not the exact strip
+weights (strip is 1.3-1.5x joseph). The ratio grows with N for every kernel:
+the next thing to understand. (A nabu timing agent may have shared the GPU
+during part of this run; to be re-timed alone.)

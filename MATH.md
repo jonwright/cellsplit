@@ -480,6 +480,11 @@ differs:
     multiply-add for c plus one K evaluation.
   - Powder: a bin collects the pixels whose corner range covers it.
 
+Irregular trajectories on the GPU are deferred until a real case needs them.
+Then: pre-sort frames into approximate (omega, dty) bins and traverse the
+bins (a voxel tests only the bins its sinusoid crosses). Measured without it:
+1e6 random frames, N = 1024, CUDA back 2.2 s, each voxel testing every frame.
+
 Shared corners: neighbouring pixels share corners, including after
 distortion. This was **measured** bitwise for pyFAI's corner arrays, on both
 the regular and the distorted Pilatus100k. So each corner's coordinates and
