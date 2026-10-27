@@ -158,3 +158,22 @@ A bug found by an agent's own equality check, not by the gates: RJ above 32
 bits at W = 30 on the JOSEPH back fast path. Gates now include W = 30 and
 non-power-of-two widths (0.37, 0.7, 2.3) for every kind (not verified by
 re-introducing that bug).
+
+## perf: scalar_inc, one core (Zen 4, perf stat, user space)
+
+One forward or back call, grid N = 512 (512^3 = 1.34e8 voxel-angles),
+G = W = 24; a run without the call (plan build, python) subtracted.
+
+| kind | dir | instructions / voxel-angle | cycles / voxel-angle | IPC |
+|---|---|---|---|---|
+| strip | fwd | 148 | 37.7 | 3.9 |
+| strip | back | 159 | 29.0 | 5.5 |
+| line | fwd | 85 | 20.7 | 4.1 |
+| line | back | 83 | 20.8 | 4.0 |
+| joseph | fwd | 195 | 37.6 | 5.2 |
+| joseph | back | 199 | 37.5 | 5.3 |
+
+The scalar code runs at IPC 4-5.5: it is bound by its instruction count, not
+by stalls. Speed has to come from fewer instructions per voxel-angle (SIMD,
+the GPU's specialised loops). JOSEPH in scalar_inc still uses the generic
+bin-range loop (no fast path), hence 195-199.
