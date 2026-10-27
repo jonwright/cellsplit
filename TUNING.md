@@ -77,3 +77,32 @@ Forward 36x and back 5.6x (strip, N = 2048, kernel) slower than ASTRA CUDA.
 Forward spends its time on per-line range estimation (float, two floors, an
 int64 multiply) for 2-3 weighted voxels per line. The float range estimate is
 also against the fixed-point design; to be replaced by integer stepping.
+
+## Round 4: CUDA round 2
+
+Forward: integer incremental range stepping per line (no float), int32
+positions relative to the voxel centre, transposed copy of x for
+column-wise lines (prep kernel, inside the kernel time). Back: 16x16 voxel
+tiles, per-angle constants in shared memory, reciprocal-multiply bin range.
+32-bit operand products. Falls back to the CPU code when int32 positions
+could overflow (G > 28, DW <= 1, DW + 64 Rmax >= 2^31). Gates pass.
+
+Kernel seconds, best of 5, grid, angles = ndet = N, width 1, G = W = 24:
+
+| N | dir | strip | line | ASTRA CUDA | strip / ASTRA |
+|---|---|---|---|---|---|
+| 512 | fwd | 0.0013 | 0.0008 | 0.0006 | 2.2 |
+| 512 | back | 0.0011 | 0.0008 | 0.0006 | 1.8 |
+| 1024 | fwd | 0.0085 | 0.0050 | 0.0017 | 5.0 |
+| 1024 | back | 0.0076 | 0.0055 | 0.0018 | 4.2 |
+| 2048 | fwd | 0.0645 | 0.0377 | 0.0088 | 7.3 |
+| 2048 | back | 0.0580 | 0.0418 | 0.0095 | 6.1 |
+
+Per lever at N = 1024 strip forward (ms): integer stepping 37.8 -> 14.5,
+int32 positions -> 10.1, transposed x -> 8.5 (line 12.6 -> 5.0), 32-bit
+products included. Back tiling shapes: no effect (instruction bound).
+phi is ~40% of strip time. Scales worse than ASTRA from 1024 to 2048 (8x vs
+5x); not explained.
+
+Trajectory (N = 1024, 1e6 random frames): back takes 2.2 s because each voxel
+thread loops over all frames; needs the frame index by omega (MATH.md 9).
