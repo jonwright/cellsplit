@@ -172,8 +172,28 @@ G = W = 24; a run without the call (plan build, python) subtracted.
 | line | back | 83 | 20.8 | 4.0 |
 | joseph | fwd | 195 | 37.6 | 5.2 |
 | joseph | back | 199 | 37.5 | 5.3 |
+| nearest | fwd | 104 | 19.0 | 5.5 |
+| nearest | back | 104 | 17.8 | 5.8 |
 
 The scalar code runs at IPC 4-5.5: it is bound by its instruction count, not
 by stalls. Speed has to come from fewer instructions per voxel-angle (SIMD,
 the GPU's specialised loops). JOSEPH in scalar_inc still uses the generic
 bin-range loop (no fast path), hence 195-199.
+
+## Stored matrix vs on the fly (one core, N = 512 grid, G = W = 24)
+
+scipy CSR (float32 data, int32 indices) times x, single thread, best of 3,
+against our on-the-fly forward (scalar_inc, 1 thread):
+
+| kind | nnz per voxel-angle | matrix size | CSR @ x | on the fly |
+|---|---|---|---|---|
+| strip | 2.1 | 2.3 GB | 0.24 s (1.2e9 nnz/s) | 0.94 s |
+| joseph | 1.7 | 1.8 GB | 0.19 s | 1.33 s |
+| nearest | 0.9 | 1.0 GB | 0.12 s | 0.67 s |
+
+On one core the stored matrix is 4-7x faster. With 48 cores the matrix is
+limited by memory bandwidth (~8 bytes per nonzero); on the fly scales with
+cores but must also get its instruction count down (nearest takes 104
+instructions per voxel-angle to place one weight of 1). Storage at N = 2048:
+about 2 nonzeros x 8.6e9 voxel-angles x 8 bytes = 140 GB (fits RAM, not
+the GPU). Not measured: multi-threaded SpMV.
