@@ -20,7 +20,7 @@ def run(be, full=False):
         raise Skip("ASTRA not importable (%s)" % e)
     n = ncases(12 if full else 6)
     rng = random.Random(17)
-    worst = {0: 0.0, 1: 0.0}
+    worst = {0: 0.0, 1: 0.0, 3: 0.0}
     for trial in range(n):
         n0, n1 = rng.randint(1, 6), rng.randint(1, 6)
         w = rng.choice([1.0, 0.5, 2.0, 1.25])
@@ -39,7 +39,7 @@ def run(be, full=False):
             c, s = np.cos(fth), np.sin(fth)
             vec = np.c_[s, -c, np.array(dty) * c, np.array(dty) * s, w * c, w * s]
             pg = astra.create_proj_geom('parallel_vec', 1, vec)
-        for kind, name in ((0, 'strip'), (1, 'line')):
+        for kind, name in ((0, 'strip'), (1, 'line'), (3, 'linear')):
             c = Case(kind=kind, **kw)
             p = c.plan(be)
             M = sparse_to_dense(*be.csr(p), nmaj=p.nrow, nmin=p.nvox, by_row=True)
@@ -50,8 +50,9 @@ def run(be, full=False):
                 d[np.abs(np.abs(Wa - ours) - ours) < 1e-6] = 0
             worst[kind] = max(worst[kind], d.max())
     assert worst[0] < STRIP_LIMIT, "strip max |diff| %.1f eps >= %d" % (worst[0], STRIP_LIMIT)
-    return "%d problems vs ASTRA: max |diff| strip %.1f eps (< %d), line %.1f eps (reported)" % (
-        n, worst[0], STRIP_LIMIT, worst[1])
+    assert worst[3] < STRIP_LIMIT, "joseph max |diff| %.1f eps >= %d" % (worst[3], STRIP_LIMIT)
+    return "%d problems vs ASTRA: max |diff| strip %.1f, joseph %.1f eps (< %d); line %.1f eps (reported)" % (
+        n, worst[0], worst[3], STRIP_LIMIT, worst[1])
 
 
 if __name__ == "__main__":

@@ -140,7 +140,7 @@ def fixed_cases():
     masks = [None, np.zeros(n0 * n1, np.uint8), np.ones(n0 * n1, np.uint8),
              np.array([1, 0, 1, 1, 0, 0, 1, 0, 1, 1, 1, 0], np.uint8)]
     dty = [k / 4.0 for k in range(-10, 11)]
-    for kind in range(3):
+    for kind in range(4):
         for G in (24, 12):
             for mi, m in enumerate(masks):
                 if mi == 3 and G == 12:

@@ -43,6 +43,12 @@ Kernels, weight of voxel v to bin [e0, e1) with centre m = (e0 + e1)/2:
             doubled for the LINE kernel)
   NEAREST  2^W to the bin containing t, i.e. floor((t - E0)/DW); a centre on
            an edge goes to the upper bin
+  JOSEPH   linear interpolation along the major axis (ASTRA 'linear', the
+           texture projectors of ASTRA CUDA and nabu): a hat footprint of
+           half-width mx and height 2^G / mx, sampled at the bin centre:
+             with u2 = e0 + e1 - 2t (doubled offset, any parity)
+             J = ((2 mx - |u2|) RJ) >> (K+1) if |u2| < 2 mx else 0,
+             RJ = 2^(W+K+G) // mx^2  (once per frame)
 
 Data sides
   grid:    angles list x regular bins, edges E0 + k DW (ASTRA 'parallel')
@@ -58,7 +64,7 @@ bounded by the plan so that sums stay < 2^63 (see bound()).
 import math
 from fractions import Fraction
 
-STRIP, LINE, NEAREST = "strip", "line", "nearest"
+STRIP, LINE, NEAREST, JOSEPH = "strip", "line", "nearest", "joseph"
 
 
 def llround(x):
@@ -83,6 +89,7 @@ class Frame(object):
         self.RMN = one // self.mn if self.mn else 0
         self.RMX = one // self.mx
         self.HMX = (1 << (G + W)) // self.mx
+        self.RJ = (1 << (W + self.K + G)) // (self.mx * self.mx)
 
     def centre(self, X2, Y2):
         return X2 * self.Cq + Y2 * self.Sq
@@ -129,6 +136,9 @@ def weights(fr, kind, t, e0, e1):
             _chord2(fr, e0 + e1 - 2 * t)
     if kind == NEAREST:
         return (1 << fr.W) if e0 <= t < e1 else 0
+    if kind == JOSEPH:
+        u2 = abs(e0 + e1 - 2 * t)
+        return ((2 * fr.mx - u2) * fr.RJ) >> (fr.K + 1) if u2 < 2 * fr.mx else 0
     raise ValueError(kind)
 
 

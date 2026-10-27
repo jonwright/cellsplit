@@ -14,7 +14,8 @@
  * Data: rows of the matrix.
  *   grid:   nangle x ndet, row = a * ndet + d (ASTRA 'parallel')
  *   frames: nframe, row = j, one bin centred on dty[j] (ASTRA 'parallel_vec')
- * Kinds: CS_STRIP, CS_LINE, CS_NEAREST.
+ * Kinds: CS_STRIP, CS_LINE, CS_NEAREST, CS_JOSEPH (linear interpolation, as
+ *   ASTRA 'linear' and the texture projectors of ASTRA CUDA and nabu).
  * G, W: fixed point bits of positions and weights: 8 <= G, 8 <= W <= 30,
  *   G + W <= 56. A weight is < 2^(W+1) (a chord can reach sqrt(2) 2^W).
  *
@@ -34,10 +35,14 @@
 #define CS_STRIP 0
 #define CS_LINE 1
 #define CS_NEAREST 2
+#define CS_JOSEPH 3
 
 #define CS_ERR_ARG (-1)       /* bad size, kind, G, W, NULL pointer */
 #define CS_ERR_SPACE (-2)     /* plan or output buffer too small */
 #define CS_ERR_RANGE (-3)     /* input value above the bound */
+#define CS_ERR_UNSUPPORTED (-4) /* valid, but not supported by this build
+                                 (e.g. a GPU path's 32-bit position limits);
+                                 never silently run elsewhere */
 
 #ifdef __cplusplus
 extern "C" {
