@@ -178,5 +178,5 @@ def frame_edges(dty, width, G):
 
 def bound(W, max_terms):
     """Largest |value| allowed in an operator input so the i64 sum is exact
-    (a weight is < 2^(W+1))."""
-    return (1 << (62 - W)) // max_terms - 1
+    (a weight is < 2^(W+1)); max_terms at least 1; clamped to int32."""
+    return min((1 << (62 - W)) // max(max_terms, 1) - 1, 2 ** 31 - 1)

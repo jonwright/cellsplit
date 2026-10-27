@@ -69,17 +69,19 @@ int cs_tomo2d_plan_frames_q(int64_t *plan, size_t plan_len,
                             double width, int kind, int G, int W);
 
 /* bounds[0]: max |x| for forward = 2^(62-W) / nactive - 1 (nactive = voxels
- * in the mask), bounds[1]: max |y| for back = 2^(62-W) / nrow - 1
+ * in the mask, at least 1), bounds[1]: max |y| for back = 2^(62-W) / nrow - 1;
+ * each clamped to INT32_MAX (inputs are int32).
  * (oracle.bound). Conservative on purpose: simple and checkable. */
 int cs_tomo2d_bounds(const int64_t *plan, int64_t *bounds);
 
-/* y[nrow] = A x, x[n0 * n1] (masked-out voxels ignored). */
+/* y[nrow] = A x, x[n0 * n1] (masked-out voxels ignored, not range-checked). */
 int cs_tomo2d_forward(const int64_t *plan, const int32_t *x, int64_t *y, int nthreads);
 
 /* x[n0 * n1] = A^T y, y[nrow] (masked-out voxels get 0). */
 int cs_tomo2d_back(const int64_t *plan, const int32_t *y, int64_t *x, int nthreads);
 
-/* Weight lost per voxel: sum over angles of 2^W minus the voxel's strip
+/* Weight lost per voxel (CS_STRIP grid plans only; CS_ERR_ARG otherwise;
+ * 0 for masked-out voxels): sum over angles of 2^W minus the voxel's strip
  * weight on the detector (grid plans; CS_ERR_ARG for frames plans). */
 int cs_tomo2d_lost(const int64_t *plan, int64_t *lost, int nthreads);
 

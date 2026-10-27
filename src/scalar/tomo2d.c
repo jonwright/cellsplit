@@ -243,6 +243,8 @@ int cs_tomo2d_bounds(const int64_t *plan, int64_t *bounds)
     nr = p.nrow;
     bounds[0] = top / na - 1;
     bounds[1] = top / nr - 1;
+    if (bounds[0] > INT32_MAX) bounds[0] = INT32_MAX;
+    if (bounds[1] > INT32_MAX) bounds[1] = INT32_MAX;
     return 0;
 }
 
