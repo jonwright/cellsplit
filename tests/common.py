@@ -134,7 +134,7 @@ def rand_in(rs, n, b):
 
 def fixed_cases():
     """Edge cases: angles 0, pi/4, pi/2, pi, 3pi/2; ties (voxel edges on bin edges); empty, full,
-    partial mask; every kind; G=W=24 and 12; grid and frames."""
+    partial mask; every kind; G=W=24 and 12; W=30; non-power-of-two widths; grid and frames."""
     out = []
     n0, n1 = 3, 4
     masks = [None, np.zeros(n0 * n1, np.uint8), np.ones(n0 * n1, np.uint8),
@@ -149,6 +149,15 @@ def fixed_cases():
                                 theta=list(SPECIAL), ndet=7, width=1.0))
                 out.append(Case(n0=n0, n1=n1, mask=m, kind=kind, geom="frames", G=G, W=G,
                                 theta=[SPECIAL[i % 5] for i in range(len(dty))], dty=dty, width=1.0))
+        # widest weights (W = 30: reciprocals above 32 bits) and bin widths that are
+        # not powers of two, on both sides of the voxel size (GPU fast paths)
+        for G, W, width in ((24, 30, 1.0), (20, 20, 0.37), (20, 20, 2.3), (16, 30, 0.7)):
+            out.append(Case(n0=n0, n1=n1, mask=None, kind=kind, geom="grid", G=G, W=W,
+                            theta=list(SPECIAL) + [0.3, 1.1, 2.0, 4.0], ndet=int(12 / width) + 2,
+                            width=width))
+            out.append(Case(n0=n0, n1=n1, mask=masks[3], kind=kind, geom="frames", G=G, W=W,
+                            theta=[SPECIAL[i % 5] + 0.1 * (i % 3) for i in range(len(dty))],
+                            dty=dty, width=width))
     return out
 
 

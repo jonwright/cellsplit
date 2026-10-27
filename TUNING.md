@@ -127,3 +127,34 @@ So most of the gap to ASTRA is our implementation, not the exact strip
 weights (strip is 1.3-1.5x joseph). The ratio grows with N for every kernel:
 the next thing to understand. (A nabu timing agent may have shared the GPU
 during part of this run; to be re-timed alone.)
+
+## Round 6: CUDA loops after nabu (MIT; loop structure only, no code copied)
+
+Back: 4 voxels per thread in nabu's 4-quadrant layout, 16x16 blocks, 128
+angles per shared-memory chunk; position split once per (block, angle,
+quadrant) into first bin + remainder, 32-bit per voxel-angle; y zero-padded,
+fixed bins per kind. Forward JOSEPH: two voxels per line per bin, one
+remainder stepped per line, x zero-padded. LINE/NEAREST forward: constant
+window per line. STRIP forward unchanged (the window was slower). Cases
+outside the fast paths use the previous kernels. Gates pass; also equal bit
+for bit to the round-4 code on 24 grid cases and N = 512 / 128 problems.
+
+Kernel ms, N = 2048, best of 5, same session:
+
+| kind | fwd | back | ASTRA fwd | ASTRA back | nabu back |
+|---|---|---|---|---|---|
+| joseph | 13.5 | 14.7 | 8.8 | 9.2 | 7.8 |
+| strip | 63.7 | 43.2 | | | |
+| line | 34.0 | 26.9 | | | |
+| nearest | 20 | 6.5 | | | |
+
+JOSEPH at N = 512 / 1024 / 2048: fwd 0.3 / 1.8 / 13.5 ms (ASTRA 0.6 / 1.7 /
+8.8), back 0.3 / 2.1 / 14.7 (ASTRA 0.6 / 1.8 / 9.2, nabu 0.3 / 1.3 / 7.8).
+The ratio growing with N was ASTRA being under-filled at small N; ours was
+already saturated, at ~250 lane-ops per voxel-angle vs ASTRA's ~46 (JOSEPH
+forward, before this round). STRIP is instruction-bound (~150 ops per line).
+
+A bug found by an agent's own equality check, not by the gates: RJ above 32
+bits at W = 30 on the JOSEPH back fast path. Gates now include W = 30 and
+non-power-of-two widths (0.37, 0.7, 2.3) for every kind (not verified by
+re-introducing that bug).
