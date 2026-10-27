@@ -118,3 +118,38 @@ is 1/(ramp width). At theta = 2 pi - 0.0012 the oracle differs from ASTRA
 by 7e-4 (5779 float32 eps), from the angle and positions rounded to 2^-24.
 STRIP is not affected (23 eps). More angle bits than position bits would
 reduce it; not decided.
+
+## Precision tiers (decided 2026-10-28)
+
+The exact oracle (Fractions, `checks/`) is the one answer. Every implementation
+is an approximation of it, in a family with a declared tier. The accurate
+kernels (fixed-24) are kept; faster families are added beside them.
+
+| tier | max error per weight vs exact | notes |
+|---|---|---|
+| exact | 0 | rational oracle |
+| fixed-24 | <= 2^-22 | current integer code; reference implementation of its family |
+| fast | <= 2^-12 (proposed) | per-angle polynomial "peak shape function"; int16/VNNI |
+| bf16 | <= 2^-8 | |
+| fp8 | <= 2^-4 | about Joseph's model error; only if much faster |
+
+Model error of the cheap kernels against exact strip (max per weight, voxel
+units, bins 1 voxel): line 0.31-0.50, Joseph 0 (at 0 deg) to 0.50 (45 deg),
+nearest 0.50. Limits are to be confirmed against what the first polynomial
+version reaches.
+
+Hard requirements in every tier:
+- exact transpose: forward and back use bitwise the same weights;
+- exact conservation: a voxel's weights over a complete detector sum to 1
+  exactly in the family's number format (differences of one cumulative
+  function, or the remainder in the last bin);
+- results independent of the thread count.
+
+Gates per family: bit-exact against the family's own reference; accuracy
+against the exact oracle at the tier's limit; the invariants above.
+
+Batching: weights shared by many slices (parallel-beam z-stacks) would make
+the weight cost negligible and suit tensor cores. Grain maps do not have
+this: their batch is the peaks of a grain, each with its own angle (a frames
+list). So instruction count per weight stays the lever for grain maps.
+GPU port of the fast family only if it wins on CPU.
