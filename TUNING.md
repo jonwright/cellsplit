@@ -29,3 +29,24 @@ ASTRA 2.2.0 CPU is single-threaded. One session, 2026-10-27
   as scalar code (-O3, SSE2 baseline: phi not vectorised, no 64-bit
   compare/min/max/mul in SSE2); 2x faster on nearest. gcc reports the phi
   loops vectorised with -mavx2 / -march=znver4; not yet timed or gated.
+
+## Round 2: SIMD (src/simd, runtime dispatch, CELLSPLIT_ISA forces one)
+
+Lanes = consecutive voxels of a row, on the scalar_bf layout: scalar prep
+(t, first bin, first edge), vector branch-free phi/chord (no 64x64 multiply:
+32-bit operands, two mul_epu32), scalar scatter for forward, vector gather
+for back. All four tables (scalar, sse41, avx2, avx512) pass every gate.
+
+| N=1024 | avx512 | avx2 | sse41 | scalar_inc | ASTRA |
+|---|---|---|---|---|---|
+| strip fwd | 11.35 | 12.79 | 19.91 | **7.47** | 10.99 |
+| strip back | **7.56** | 9.01 | 15.30 | 8.04 | 10.87 |
+| line fwd | 8.41 | 8.84 | 11.16 | **3.98** | 4.41 |
+| line back | 4.37 | 4.84 | 6.66 | 4.09 | **3.80** |
+| nearest fwd | 3.05 | 3.19 | 3.32 | 5.13 | - |
+
+Not kept as the default: slower than scalar_inc except strip back. The phi
+arithmetic is no longer the cost; the scalar prep, the weights round trip
+through memory and the scalar forward scatter (read-modify-write of nb bins
+per voxel) are. Kept in the tree for its dispatch and 64-bit-free vector
+arithmetic. Timings sequential, single thread, conda cc 13.3.
