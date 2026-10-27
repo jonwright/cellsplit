@@ -50,3 +50,30 @@ arithmetic is no longer the cost; the scalar prep, the weights round trip
 through memory and the scalar forward scatter (read-modify-write of nb bins
 per voxel) are. Kept in the tree for its dispatch and 64-bit-free vector
 arithmetic. Timings sequential, single thread, conda cc 13.3.
+
+## Round 3: CUDA first version (src/cuda, L40S sm_89)
+
+Forward (radon): one thread per matrix row; per volume line (rows or columns
+by |Cq| >= |Sq|) a voxel range from a float estimate with 0.05 voxel margin
+(a superset: the exact integer weights are zero outside), int64 weights as
+the oracle. Back (iradon): one thread per voxel, all angles in order. No
+atomics. Bit-exact (gates quick and full pass). Plan and sparse calls are the
+CPU scalar_inc code.
+
+Seconds, best of 5, grid, angles = ndet = N, width 1, G = W = 24; ours
+kernel / end-to-end (malloc + copies each call); ASTRA CUDA run() of
+FP_CUDA / BP_CUDA (interpolating projector, not strip):
+
+| N | dir | strip | line | ASTRA CUDA |
+|---|---|---|---|---|
+| 512 | fwd | 0.0041 / 0.0049 | 0.0037 / 0.0044 | 0.0006 |
+| 512 | back | 0.0013 / 0.0020 | 0.0009 / 0.0016 | 0.0006 |
+| 1024 | fwd | 0.0378 / 0.0398 | 0.0365 / 0.0385 | 0.0017 |
+| 1024 | back | 0.0089 / 0.0107 | 0.0067 / 0.0085 | 0.0018 |
+| 2048 | fwd | 0.319 / 0.344 | 0.311 / 0.336 | 0.0088 |
+| 2048 | back | 0.0706 / 0.0953 | 0.0525 / 0.0772 | 0.0093 |
+
+Forward 36x and back 5.6x (strip, N = 2048, kernel) slower than ASTRA CUDA.
+Forward spends its time on per-line range estimation (float, two floors, an
+int64 multiply) for 2-3 weighted voxels per line. The float range estimate is
+also against the fixed-point design; to be replaced by integer stepping.

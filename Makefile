@@ -2,7 +2,7 @@ CC ?= gcc
 CFLAGS = -O2 -std=c99 -fPIC -Wall -Wextra -Iinclude
 VARIANTS = scalar scalar_inc scalar_bf simd
 
-.PHONY: all check clean $(VARIANTS)
+.PHONY: all check clean cuda $(VARIANTS)
 all: $(VARIANTS)
 scalar: build/libcellsplit_scalar.so
 scalar_inc: build/libcellsplit_scalar_inc.so
@@ -19,6 +19,14 @@ build/libcellsplit_simd.so: $(wildcard src/simd/*.h)
 build/libcellsplit_%.so: src/%/tomo2d.c include/cellsplit/tomo2d.h
 	mkdir -p build
 	$(CC) $(CFLAGS) -shared -o $@ $< -lm
+
+# cuda: not in VARIANTS. CPU code of scalar_inc for the plan / sparse calls, CUDA forward / back.
+cuda: build/libcellsplit_cuda.so
+build/cuda_cpu.o: src/scalar_inc/tomo2d.c include/cellsplit/tomo2d.h
+	mkdir -p build
+	$(CC) $(CFLAGS) -Dcs_tomo2d_forward=cs_cpu_forward -Dcs_tomo2d_back=cs_cpu_back -c -o $@ $<
+build/libcellsplit_cuda.so: src/cuda/tomo2d.cu build/cuda_cpu.o include/cellsplit/tomo2d.h
+	nvcc -O3 -arch=sm_89 -Iinclude -Xcompiler -fPIC -shared -o $@ $< build/cuda_cpu.o
 
 check: all
 	for v in $(VARIANTS); do CELLSPLIT_BACKEND=c:build/libcellsplit_$$v.so python3 tests/run_gates.py || exit 1; done

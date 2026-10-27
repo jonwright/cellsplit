@@ -2,10 +2,15 @@
 to bench/results.jsonl.
 
   python3 bench/bench_tomo2d.py --variant scalar --flags "-O3 -march=native" [--sizes 256 512]
-         [--astra] [--reps 5] [--gates pass]
+         [--astra] [--reps 5] [--gates pass] [--problems grid traj roi]
 
-Problem: n0 = n1 = N, angles = N over [0, pi), det = N bins of width 1 (grid); kinds strip, line,
-nearest; nthreads = 1 and 0 (= all, the implementation's default). Plan build is not timed.
+Problems (--problems, default grid):
+  grid: n0 = n1 = N, angles = N over [0, pi), det = N bins of width 1.
+  traj: frames plan, N*N frames, angles uniform in [0, pi) and dty uniform in [-N/2, N/2]
+        (fixed seed), width 1, volume N x N.
+  roi:  grid plan, volume N x N with a 64 x 64 square mask in the middle, angles = N, det = N.
+Kinds strip, line, nearest; nthreads = 1 and 0 (= all, the implementation's default). Plan build is
+not timed. Each JSON line has "problem" (the type above) and "problem_desc" (text).
 Backend: CELLSPLIT_BACKEND (default c:build/libcellsplit_scalar.so). Voxel-angles/s = N^3 / seconds.
 """
 import argparse
@@ -40,6 +45,28 @@ def best(f, reps):
         f()
         t.append(time.perf_counter() - t0)
     return min(t)
+
+
+PROBLEMS = ("grid", "traj", "roi")
+
+
+def make_plan(be, prob, N, kind):
+    """(plan, description) for one problem type at size N."""
+    theta = np.linspace(0, math.pi, N, endpoint=False)
+    if prob == "grid":
+        return (be.plan_grid(N, N, None, theta, N, 1.0, kind, 24, 24),
+                "N=%d angles=%d det=%d width=1 grid" % (N, N, N))
+    if prob == "traj":
+        r = np.random.RandomState(0)
+        th = r.uniform(0, math.pi, N * N)
+        dty = r.uniform(-N / 2.0, N / 2.0, N * N)
+        return (be.plan_frames(N, N, None, th, dty, 1.0, kind, 24, 24),
+                "N=%d frames=%d width=1 traj (random angle, dty in [-N/2, N/2])" % (N, N * N))
+    mask = np.zeros((N, N), np.uint8)
+    h = N // 2
+    mask[h - 32:h + 32, h - 32:h + 32] = 1
+    return (be.plan_grid(N, N, mask, theta, N, 1.0, kind, 24, 24),
+            "N=%d angles=%d det=%d width=1 grid roi 64x64" % (N, N, N))
 
 
 def astra_time(N, kind, reps):
@@ -79,6 +106,7 @@ def main():
     ap.add_argument("--reps", type=int, default=5)
     ap.add_argument("--astra", action="store_true", help="also time ASTRA CPU (strip, line)")
     ap.add_argument("--gates", default="unknown", help="pass|fail|unknown for this build")
+    ap.add_argument("--problems", nargs="+", default=["grid"], choices=PROBLEMS)
     ap.add_argument("--out", default=os.path.join(HERE, "results.jsonl"))
     a = ap.parse_args()
     be = get_backend()
@@ -89,30 +117,31 @@ def main():
                                 gates=a.gates, ncpu=os.cpu_count(), date=time.strftime("%Y-%m-%d %H:%M:%S")), **k)
     lines = []
     for N in a.sizes:
-        theta = np.linspace(0, math.pi, N, endpoint=False)
-        for kind, kn in enumerate(KIND_NAMES):
-            p = be.plan_grid(N, N, None, theta, N, 1.0, kind, 24, 24)
-            x = rs.randint(-1000, 1001, N * N).astype(np.int32)
-            y = rs.randint(-1000, 1001, N * N).astype(np.int32)
-            for nt in (1, 0):
-                for d, f in (("forward", lambda: be.forward(p, x, nt)), ("back", lambda: be.back(p, y, nt))):
-                    s = best(f, a.reps)
-                    r = rec(threads=nt, problem="N=%d angles=%d det=%d width=1 grid" % (N, N, N),
-                            N=N, kind=kn, direction=d, seconds=s, voxel_angles_per_s=N ** 3 / s)
-                    lines.append(r)
-                    print("N=%4d %-7s %-7s threads=%d %8.4f s  %.3e voxel-angle/s" % (N, kn, d, nt, s, N ** 3 / s))
-                    sys.stdout.flush()
-            del p
+        for prob in a.problems:
+            for kind, kn in enumerate(KIND_NAMES):
+                p, desc = make_plan(be, prob, N, kind)
+                x = rs.randint(-1000, 1001, N * N).astype(np.int32)
+                y = rs.randint(-1000, 1001, p.nrow).astype(np.int32)
+                for nt in (1, 0):
+                    for d, f in (("forward", lambda: be.forward(p, x, nt)), ("back", lambda: be.back(p, y, nt))):
+                        s = best(f, a.reps)
+                        r = rec(threads=nt, problem=prob, problem_desc=desc,
+                                N=N, kind=kn, direction=d, seconds=s, voxel_angles_per_s=N ** 3 / s)
+                        lines.append(r)
+                        print("N=%4d %-5s %-7s %-7s threads=%d %8.4f s  %.3e voxel-angle/s" % (
+                            N, prob, kn, d, nt, s, N ** 3 / s))
+                        sys.stdout.flush()
+                del p
         if a.astra:
             for kn in ("strip", "line"):
                 t = astra_time(N, kn, a.reps)
                 for d in ("forward", "back"):
                     r = rec(variant="astra-cpu", flags="astra 2.2 CPU", backend="astra", threads=1,
-                            problem="N=%d angles=%d det=%d width=1 grid" % (N, N, N), N=N, kind=kn,
-                            direction=d, seconds=t[d], voxel_angles_per_s=N ** 3 / t[d])
+                            problem="grid", problem_desc="N=%d angles=%d det=%d width=1 grid" % (N, N, N),
+                            N=N, kind=kn, direction=d, seconds=t[d], voxel_angles_per_s=N ** 3 / t[d])
                     lines.append(r)
                     mine = [l for l in lines if l["variant"] == a.variant and l["N"] == N and l["kind"] == kn
-                            and l["direction"] == d and l["threads"] == 1]
+                            and l["direction"] == d and l["threads"] == 1 and l["problem"] == "grid"]
                     print("N=%4d %-7s %-7s ASTRA %8.4f s%s" % (N, kn, d, t[d],
                           "  (ASTRA time / %s 1-thread time = %.2f)" % (a.variant, t[d] / mine[0]["seconds"]) if mine else ""))
     with open(a.out, "a") as f:
