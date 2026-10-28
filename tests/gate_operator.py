@@ -5,6 +5,15 @@ import numpy as np
 from common import cases, fixed_cases, ncases, rand_in, script_main, Case, O
 from backend import CS_ERR_RANGE
 
+CS_ERR_UNSUPPORTED = -4
+
+
+def supported(be, p):
+    """False if this build declines the plan's operator (CS_ERR_UNSUPPORTED): counted, not passed."""
+    y0 = np.zeros(p.nrow, np.int64)
+    rc = be.forward_rc(p, np.zeros(p.nvox, np.int32), y0, 1)
+    return rc != CS_ERR_UNSUPPORTED
+
 
 def mv(M, x):
     return [sum(int(a) * int(b) for a, b in zip(row, x) if a) for row in M.tolist()]
@@ -18,8 +27,12 @@ def mtv(M, y):
 def run(be, full=False):
     n = ncases(120 if full else 30)
     rs = np.random.RandomState(5)
+    nunsup = 0
     for i, c in enumerate(fixed_cases() + cases(2002, n)):
         M, p = c.ref(), c.plan(be)
+        if not supported(be, p):
+            nunsup += 1
+            continue
         ctx = "case %d %r" % (i, c)
         if p.nactive == 0:
             bx = 1000                      # header: 2^(62-W) / nactive, undefined for an empty mask
@@ -51,7 +64,8 @@ def run(be, full=False):
             x[~act] = 12345                # masked-out voxels are ignored
             assert be.forward(p, x).tolist() == mv(M, x), "forward masked-out input " + ctx
     nr = range_checks(be)
-    return "%d+fixed cases x 5 inputs exact; %d range checks" % (n, nr)
+    return "%d+fixed cases x 5 inputs exact; %d range checks; %d cases declined (CS_ERR_UNSUPPORTED)" % (
+        n, nr, nunsup)
 
 
 def range_checks(be):
@@ -67,6 +81,8 @@ def range_checks(be):
                 continue
             c = Case(mask=None, kind=kind, geom="grid", theta=th, width=1.0, **s)
             p = c.plan(be)
+            if not supported(be, p):
+                continue
             bx, by = be.bounds(p)
             assert bx + 1 <= 2 ** 31 and by + 1 <= 2 ** 31, "test setup: bound too large for int32"
             rs = np.random.RandomState(k)

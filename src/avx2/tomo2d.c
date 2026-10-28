@@ -386,6 +386,7 @@ int cs_tomo2d_back(const int64_t *plan, const int32_t *y, int64_t *x, int nthrea
     size_t ys;
     if (err) return err;
     if (x == NULL || y == NULL) return CS_ERR_ARG;
+    if (p.kind == CS_STRIP_FAST) return cs_sc_back(plan, y, x, nthreads);
     memset(&b, 0, sizeof b);
     if (!back_ok(&p, plan, &b)) return cs_sc_back(plan, y, x, nthreads);
     cs_tomo2d_bounds(plan, bnd);
@@ -591,6 +592,7 @@ int cs_tomo2d_forward(const int64_t *plan, const int32_t *x, int64_t *y, int nth
     size_t nm, nT;
     if (err) return err;
     if (x == NULL || y == NULL) return CS_ERR_ARG;
+    if (p.kind == CS_STRIP_FAST) return cs_sc_forward(plan, x, y, nthreads);
     if (!fwd_ok(&p, plan)) return cs_sc_forward(plan, x, y, nthreads);
     cs_tomo2d_bounds(plan, bnd);
     nt = nthr(nthreads);

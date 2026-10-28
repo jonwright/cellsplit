@@ -17,15 +17,21 @@ enum { H_MAGIC, H_N0, H_N1, H_KIND, H_G, H_W, H_GRID, H_NANGLE, H_NDET, H_NROW,
 /* frame slot words */
 enum { F_CQ, F_SQ, F_R, F_r, F_MN, F_MX, F_RMN, F_RMX, F_HMX, F_SPAN, F_E0, F_RJ };
 
+/* 'fast' kind tables, one per angle (oracle/fast_tomo2d.py) */
+#define FB 16
+struct FTs { int np, nb; int64_t s[5], h[4], *tab; };
+
 typedef struct {
     int n0, n1, kind, G, W, K, grid, nangle, ndet, nrow;
     int64_t nactive, DW;
     const int64_t *fr;
     const uint8_t *mask;
+    struct FTs *ft;
 } P;
 
 typedef struct {
     int64_t Cq, Sq, R, r, mn, mx, RMN, RMX, HMX, span, E0, RJ;
+    const struct FTs *ft;
 } Fr;
 
 size_t cs_tomo2d_plan_len(int n0, int n1, int nangle, int nrow)
@@ -45,6 +51,7 @@ static int load(const int64_t *plan, P *p)
     p->nactive = plan[H_NACTIVE]; p->DW = plan[H_DW];
     p->fr = plan + plan[H_OFFF];
     p->mask = (const uint8_t *)(plan + plan[H_OFFM]);
+    p->ft = NULL;
     return 0;
 }
 
@@ -54,12 +61,14 @@ static void getfr(const P *p, int a, Fr *f)
     f->Cq = s[F_CQ]; f->Sq = s[F_SQ]; f->R = s[F_R]; f->r = s[F_r];
     f->mn = s[F_MN]; f->mx = s[F_MX]; f->RMN = s[F_RMN]; f->RMX = s[F_RMX];
     f->HMX = s[F_HMX]; f->span = s[F_SPAN]; f->E0 = s[F_E0]; f->RJ = s[F_RJ];
+    f->ft = p->ft ? p->ft + a : NULL;
 }
 
 static int check_args(int n0, int n1, const void *mask_unused, int kind, int G, int W)
 {
     (void)mask_unused;
-    if (n0 < 1 || n1 < 1 || kind < CS_STRIP || kind > CS_JOSEPH) return CS_ERR_ARG;
+    if (n0 < 1 || n1 < 1 || kind < CS_STRIP || kind > CS_STRIP_FAST) return CS_ERR_ARG;
+    if (kind == CS_STRIP_FAST && W > 24) return CS_ERR_ARG;
     if (G < 8 || W < 8 || W > 30 || G + W > 56) return CS_ERR_ARG;
     return 0;
 }
@@ -117,6 +126,103 @@ static int64_t chord2(const P *p, const Fr *f, int64_t u2)
     return f->HMX;
 }
 
+/* ---- CS_STRIP_FAST: per-angle piecewise quadratic of the in-bin offset ---- */
+
+static int64_t fmod_pos(int64_t a, int64_t b) /* b > 0 */
+{
+    int64_t m = a % b;
+    return m < 0 ? m + b : m;
+}
+
+static void ft_free(P *p)
+{
+    int a;
+    if (p->ft == NULL) return;
+    for (a = 0; a < p->nangle; a++) free(p->ft[a].tab);
+    free(p->ft);
+    p->ft = NULL;
+}
+
+static int ft_make(P *p)
+{
+    int a, i, j, q, n;
+    int64_t DW = p->DW, one = (int64_t)1 << FB;
+    p->ft = (struct FTs *)calloc((size_t)p->nangle, sizeof(struct FTs));
+    if (p->ft == NULL) return CS_ERR_SPACE;
+    for (a = 0; a < p->nangle; a++) {
+        Fr f;
+        struct FTs *t = p->ft + a;
+        int64_t av[3], cuts[5];
+        getfr(p, a, &f);
+        av[0] = 2 * f.R; av[1] = f.R + f.r; av[2] = f.R - f.r;
+        n = 1; cuts[0] = 0;
+        for (i = 0; i < 3; i++) {
+            int64_t B = (int64_t)((((__int128)fmod_pos(-av[i], DW) << FB) + DW - 1) / DW);
+            if (B <= 0 || B >= one) continue;
+            for (j = 1; j < n && cuts[j] < B; j++) ;
+            if (j < n && cuts[j] == B) continue;
+            memmove(cuts + j + 1, cuts + j, (size_t)(n - j) * sizeof(int64_t));
+            cuts[j] = B; n++;
+        }
+        cuts[n++] = one;
+        t->np = n - 1;
+        t->nb = (int)((2 * f.R) / DW + 2);
+        t->tab = (int64_t *)malloc((size_t)t->np * (size_t)(t->nb + 1) * 3 * sizeof(int64_t));
+        if (t->tab == NULL) { ft_free(p); return CS_ERR_SPACE; }
+        for (q = 0; q < t->np; q++) {
+            int64_t s = cuts[q], e = cuts[q + 1], h = (e - s) / 2;
+            t->s[q] = s; t->h[q] = h;
+            for (j = 0; j <= t->nb; j++) {
+                int64_t *c = t->tab + ((size_t)q * (t->nb + 1) + j) * 3, u0 = (int64_t)j * DW - f.R;
+                int64_t P0 = phi(p, &f, u0 - (int64_t)(((__int128)s * DW) >> FB));
+                if (h < 1) { c[0] = P0; c[1] = 0; c[2] = 0; }
+                else {
+                    int64_t P1 = phi(p, &f, u0 - (int64_t)(((__int128)(s + h) * DW) >> FB));
+                    int64_t P2 = phi(p, &f, u0 - (int64_t)(((__int128)(s + 2 * h) * DW) >> FB));
+                    c[0] = P0; c[1] = 4 * P1 - 3 * P0 - P2; c[2] = P0 - 2 * P1 + P2;
+                }
+            }
+        }
+    }
+    return 0;
+}
+
+/* load + tables for kind CS_STRIP_FAST; pair with ft_free */
+static int loadf(const int64_t *plan, P *p)
+{
+    int err = load(plan, p);
+    if (err == 0 && p->kind == CS_STRIP_FAST) err = ft_make(p);
+    return err;
+}
+
+/* weight of the voxel at t to bin k: Phi_{j+1} - Phi_j, j = k - k0 (running max from Phi_0 = 0) */
+static int64_t fast_w(const P *p, const Fr *f, int64_t t, int64_t k)
+{
+    const struct FTs *ft = f->ft;
+    int64_t DW = p->DW, one = (int64_t)1 << p->W, Em = fmod_pos(f->E0, DW);
+    int64_t q = t - Em - f->R, k0 = floordiv(q, DW), rem = q - k0 * DW, F, j, x, h, lo = 0, hi = 0, i;
+    const int64_t *tb;
+    int pc = 0;
+    F = DW < ((int64_t)1 << 46) ? (rem << FB) / DW : (int64_t)(((__int128)rem << FB) / DW);
+    j = (f->E0 - Em) / DW + k - k0;
+    if (j < 0 || j >= ft->nb) return 0;
+    while (pc < ft->np - 1 && F >= ft->s[pc + 1]) pc++;
+    x = F - ft->s[pc]; h = ft->h[pc];
+    tb = ft->tab + (size_t)pc * (ft->nb + 1) * 3;
+    for (i = 1; i <= j + 1; i++) {
+        int64_t v;
+        if (i == ft->nb) v = one;
+        else {
+            v = tb[3 * i];
+            if (h > 0) v += floordiv(x * (tb[3 * i + 1] * h + tb[3 * i + 2] * x), 2 * h * h);
+            if (v < hi) v = hi;
+            if (v > one) v = one;
+        }
+        lo = hi; hi = v;
+    }
+    return hi - lo;
+}
+
 /* weight of the voxel at t to bin k (edges E0 + k DW, + DW) */
 static int64_t weight(const P *p, const Fr *f, int64_t t, int64_t k)
 {
@@ -127,6 +233,8 @@ static int64_t weight(const P *p, const Fr *f, int64_t t, int64_t k)
     case CS_LINE:
         s = e0 + e1 - 2 * t;
         return (s % 2 == 0) ? chord(p, f, s / 2) : chord2(p, f, s);
+    case CS_STRIP_FAST:
+        return fast_w(p, f, t, k);
     case CS_JOSEPH:
         s = e0 + e1 - 2 * t;
         if (s < 0) s = -s;
@@ -260,10 +368,10 @@ int cs_tomo2d_bounds(const int64_t *plan, int64_t *bounds)
 
 /* ---- operators ---- */
 
-static int forward_ref(const int64_t *plan, const int32_t *x, int64_t *y, int nthreads)
+static int forward_ref_i(const P *pp, const int64_t *plan, const int32_t *x, int64_t *y, int nthreads)
 {
-    P p; Fr f;
-    int a, r, c, err = load(plan, &p);
+    P p = *pp; Fr f;
+    int a, r, c, err = 0;
     int64_t bnd[2], v, k, k0, k1;
     (void)nthreads;
     if (err) return err;
@@ -290,10 +398,20 @@ static int forward_ref(const int64_t *plan, const int32_t *x, int64_t *y, int nt
     return 0;
 }
 
-static int back_ref(const int64_t *plan, const int32_t *y, int64_t *x, int nthreads)
+static int forward_ref(const int64_t *plan, const int32_t *x, int64_t *y, int nthreads)
 {
-    P p; Fr f;
-    int a, r, c, err = load(plan, &p);
+    P p;
+    int err = loadf(plan, &p);
+    if (err) return err;
+    err = forward_ref_i(&p, plan, x, y, nthreads);
+    ft_free(&p);
+    return err;
+}
+
+static int back_ref_i(const P *pp, const int64_t *plan, const int32_t *y, int64_t *x, int nthreads)
+{
+    P p = *pp; Fr f;
+    int a, r, c, err = 0;
     int64_t bnd[2], v, k, k0, k1, i;
     (void)nthreads;
     if (err) return err;
@@ -322,6 +440,16 @@ static int back_ref(const int64_t *plan, const int32_t *y, int64_t *x, int nthre
         }
     }
     return 0;
+}
+
+static int back_ref(const int64_t *plan, const int32_t *y, int64_t *x, int nthreads)
+{
+    P p;
+    int err = loadf(plan, &p);
+    if (err) return err;
+    err = back_ref_i(&p, plan, y, x, nthreads);
+    ft_free(&p);
+    return err;
 }
 
 #define scatter_call(NB, m, kk, w, xv, acc) scatter(NB, m, kk, w, xv, acc)
@@ -489,7 +617,7 @@ int cs_tomo2d_forward(const int64_t *plan, const int32_t *x, int64_t *y, int nth
     if (err) return err;
     if (x == NULL || y == NULL) return CS_ERR_ARG;
     nbmax = max_nb(&p);
-    if (p.kind == CS_JOSEPH || nbmax > NBMAX) return forward_ref(plan, x, y, nthreads);
+    if (p.kind >= CS_JOSEPH || nbmax > NBMAX) return forward_ref(plan, x, y, nthreads);
     cs_tomo2d_bounds(plan, bnd);
     nv = (int64_t)p.n0 * p.n1;
     xm = (int32_t *)malloc((size_t)nv * sizeof(int32_t));
@@ -537,7 +665,7 @@ int cs_tomo2d_back(const int64_t *plan, const int32_t *y, int64_t *x, int nthrea
     if (err) return err;
     if (x == NULL || y == NULL) return CS_ERR_ARG;
     nbmax = max_nb(&p);
-    if (p.kind == CS_JOSEPH || nbmax > NBMAX) return back_ref(plan, y, x, nthreads);
+    if (p.kind >= CS_JOSEPH || nbmax > NBMAX) return back_ref(plan, y, x, nthreads);
     cs_tomo2d_bounds(plan, bnd);
     for (i = 0; i < p.nrow; i++) {
         int64_t yv = y[i];
@@ -670,13 +798,14 @@ static int64_t csc_pass(const P *p, int64_t *indptr, int32_t *indices, uint32_t 
 }
 
 /* Sizes (see cellsplit/tomo2d.h): the CSR counting pass, runs counted per row. */
-int cs_tomo2d_sizes(const int64_t *plan, int64_t *sizes, int nthreads)
+static int sizes_i(const P *pp, const int64_t *plan, int64_t *sizes, int nthreads)
 {
-    P p;
+    (void)plan;
+    P p = *pp;
     Fr f;
     int a, r, c;
     int64_t v, k, k0, k1, i, nnz = 0, nruns = 0, nrow, ptr, *prev, *run;
-    int err = load(plan, &p);
+    int err = 0;
     (void)nthreads;
     if (err) return err;
     if (sizes == NULL) return CS_ERR_ARG;
@@ -714,10 +843,21 @@ int cs_tomo2d_sizes(const int64_t *plan, int64_t *sizes, int nthreads)
     return 0;
 }
 
-int cs_tomo2d_nnz(const int64_t *plan, int64_t *nnz, int nthreads)
+int cs_tomo2d_sizes(const int64_t *plan, int64_t *sizes, int nthreads)
 {
     P p;
-    int err = load(plan, &p);
+    int err = loadf(plan, &p);
+    if (err) return err;
+    err = sizes_i(&p, plan, sizes, nthreads);
+    ft_free(&p);
+    return err;
+}
+
+static int nnz_i(const P *pp, const int64_t *plan, int64_t *nnz, int nthreads)
+{
+    (void)plan;
+    P p = *pp;
+    int err = 0;
     (void)nthreads;
     if (err) return err;
     if (nnz == NULL) return CS_ERR_ARG;
@@ -725,12 +865,22 @@ int cs_tomo2d_nnz(const int64_t *plan, int64_t *nnz, int nthreads)
     return 0;
 }
 
-int cs_tomo2d_csr(const int64_t *plan, int64_t *indptr, int32_t *indices, uint32_t *data,
-                  int64_t nnz, int nthreads)
+int cs_tomo2d_nnz(const int64_t *plan, int64_t *nnz, int nthreads)
 {
     P p;
+    int err = loadf(plan, &p);
+    if (err) return err;
+    err = nnz_i(&p, plan, nnz, nthreads);
+    ft_free(&p);
+    return err;
+}
+
+static int csr_i(const P *pp, const int64_t *plan, int64_t *indptr, int32_t *indices, uint32_t *data, int64_t nnz, int nthreads)
+{
+    (void)plan;
+    P p = *pp;
     int64_t i, tot;
-    int err = load(plan, &p);
+    int err = 0;
     (void)nthreads;
     if (err) return err;
     if (indptr == NULL || indices == NULL || data == NULL || nnz < 0) return CS_ERR_ARG;
@@ -745,12 +895,22 @@ int cs_tomo2d_csr(const int64_t *plan, int64_t *indptr, int32_t *indices, uint32
     return 0;
 }
 
-int cs_tomo2d_csc(const int64_t *plan, int64_t *indptr, int32_t *indices, uint32_t *data,
-                  int64_t nnz, int nthreads)
+int cs_tomo2d_csr(const int64_t *plan, int64_t *indptr, int32_t *indices, uint32_t *data, int64_t nnz, int nthreads)
 {
     P p;
+    int err = loadf(plan, &p);
+    if (err) return err;
+    err = csr_i(&p, plan, indptr, indices, data, nnz, nthreads);
+    ft_free(&p);
+    return err;
+}
+
+static int csc_i(const P *pp, const int64_t *plan, int64_t *indptr, int32_t *indices, uint32_t *data, int64_t nnz, int nthreads)
+{
+    (void)plan;
+    P p = *pp;
     int64_t i, tot, nv;
-    int err = load(plan, &p);
+    int err = 0;
     (void)nthreads;
     if (err) return err;
     if (indptr == NULL || indices == NULL || data == NULL || nnz < 0) return CS_ERR_ARG;
@@ -762,4 +922,14 @@ int cs_tomo2d_csc(const int64_t *plan, int64_t *indptr, int32_t *indices, uint32
     for (i = 0; i < nv; i++) indptr[i + 1] += indptr[i];
     csc_pass(&p, indptr, indices, data, 1);
     return 0;
+}
+
+int cs_tomo2d_csc(const int64_t *plan, int64_t *indptr, int32_t *indices, uint32_t *data, int64_t nnz, int nthreads)
+{
+    P p;
+    int err = loadf(plan, &p);
+    if (err) return err;
+    err = csc_i(&p, plan, indptr, indices, data, nnz, nthreads);
+    ft_free(&p);
+    return err;
 }

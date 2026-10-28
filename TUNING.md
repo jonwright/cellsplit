@@ -358,3 +358,30 @@ AVX-512 multiply, scalar add into the histogram.
 Not kept: packing halves the bytes but is slower at 200 bins and only ties at
 2000; the per-pixel scatter-add into the histogram remains and padding adds
 work. Consistent with earlier experience that packing costs what it saves.
+
+## Round 10: CS_STRIP_FAST (per-angle piecewise quadratic) in C; AVX-512 path
+
+Implemented in every CPU library (generic loops; avx512 fast path), bit-exact
+(gates; 0 mismatches in 1800 random calls vs scalar_inc). CUDA forward/back
+decline it (CS_ERR_UNSUPPORTED) for now.
+
+perf, one thread, N = 512, G = W = 24, AVX-512:
+
+| kind | dir | instr / voxel-angle | cycles / voxel-angle | IPC |
+|---|---|---|---|---|
+| strip (fixed-24) | fwd | 22.8 | 13.2 | 1.7 |
+| strip (fixed-24) | back | 14.9 | 8.6 | 1.7 |
+| strip_fast | fwd | 37.7 | 15.3 | 2.5 |
+| strip_fast | back | 11.0 | 9.0 | 1.2 |
+
+Seconds: strip_fast is 3-12% SLOWER than fixed-24 strip at N = 1024 and
+2048, 1 and 48 threads (e.g. N = 2048, 48 threads: fwd 0.734 vs 0.669 s,
+back 0.434 vs 0.415 s; joseph 0.140 / 0.114 s).
+
+Why (lead's reading): the spec as written is not SIMD-friendly. Each edge
+needs a floor division (done in double with a correction step), the piece
+lookup needs permutes, the running max is serial over edges, and the
+forward still scatters per voxel. The per-voxel bookkeeping, not the weight
+formula, dominates; fixed-24 phi was already cheap at 16 lanes. A spec
+designed for SIMD (multiply-shift instead of division, int32 Horner, no
+running max) is the open question.

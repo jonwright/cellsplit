@@ -632,7 +632,7 @@ extern "C" int cs_tomo2d_forward(const int64_t *plan, const int32_t *x, int64_t 
 {
     (void)nthreads;
     if (plan == NULL || plan[H_MAGIC] != MAGIC) return CS_ERR_ARG;
-    if (!fits32(plan)) return CS_ERR_UNSUPPORTED;
+    if (plan[H_KIND] == CS_STRIP_FAST || !fits32(plan)) return CS_ERR_UNSUPPORTED;
     return run(plan, x, y, 1);
 }
 
@@ -640,6 +640,6 @@ extern "C" int cs_tomo2d_back(const int64_t *plan, const int32_t *y, int64_t *x,
 {
     (void)nthreads;
     if (plan == NULL || plan[H_MAGIC] != MAGIC) return CS_ERR_ARG;
-    if (!fits32(plan)) return CS_ERR_UNSUPPORTED;
+    if (plan[H_KIND] == CS_STRIP_FAST || !fits32(plan)) return CS_ERR_UNSUPPORTED;
     return run(plan, y, x, 0);
 }
