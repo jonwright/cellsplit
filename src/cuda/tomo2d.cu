@@ -306,6 +306,70 @@ __global__ void fwd_kernel(Pd p, const int32_t *x, const int32_t *xT, int64_t *y
 #ifndef FBS
 #define FBS 128
 #endif
+/* STRIP forward, G consecutive bins per thread (bins k .. k + G - 1): one line walk over the union window of the G
+ * bins. Per voxel the G + 1 edge values phi(u0 + e DW) are computed once; bin j takes phi(edge j + 1) - phi(edge j),
+ * the same integer as fwd_body. Needs (G + 1) DW + 64 Rmax < 2^31 (host). */
+template <int G, bool SM, bool I32>
+__device__ __forceinline__ void fwd_strip_grp(const Pd &p, int a, int k, const int32_t *x, const int32_t *xT, int64_t *y)
+{
+    Fc f = getf<CS_STRIP>(p, a);
+    int64_t e0 = f.E0 + (int64_t)k * p.DW, lo = e0 - f.R, hi = e0 + (int64_t)G * p.DW + f.R;
+    int64_t sum[G];
+    typename Acc<I32>::T acc[G];
+    int cnt = 0;
+    #pragma unroll
+    for (int j = 0; j < G; j++) { sum[j] = 0; acc[j] = 0; }
+    bool rows = llabs(f.Cq) >= llabs(f.Sq);
+    int64_t A = rows ? llabs(f.Cq) : llabs(f.Sq), T0;
+    int32_t A2 = (int32_t)(2 * A), d;
+    int nl = rows ? p.n0 : p.n1, nc = rows ? p.n1 : p.n0;
+    bool mir = rows ? (f.Cq < 0) : (f.Sq > 0);
+    if (rows) { T0 = (int64_t)(p.n0 - 1) * f.Sq - (int64_t)(p.n1 - 1) * A; d = (int32_t)(-2 * f.Sq); }
+    else      { T0 = -(int64_t)(p.n1 - 1) * f.Cq - (int64_t)(p.n0 - 1) * A; d = (int32_t)(2 * f.Cq); }
+    int64_t c0 = -fdiv(T0 - lo, A2), c1 = fdiv(hi - T0, A2);
+    int32_t rel0 = (int32_t)(T0 + A2 * c0 - lo), rel1 = (int32_t)(hi - (T0 + A2 * c1));
+    for (int l = 0; l < nl; l++) {
+        int cl0 = (int)(c0 < 0 ? 0 : c0), cl1 = (int)(c1 > nc - 1 ? nc - 1 : c1);
+        if (cl0 <= cl1) {
+            int32_t u0 = f.R - rel0 - A2 * (int32_t)(cl0 - c0);
+            const int32_t *xl = (rows ? x + (size_t)l * p.xs0 : xT + (size_t)l * p.xs1) + FP;
+            for (int c = cl0; c <= cl1; c++, u0 -= A2) {
+                int32_t xv = __ldg(xl + (mir ? nc - 1 - c : c));
+                int32_t ph[G + 1];
+                #pragma unroll
+                for (int e = 0; e <= G; e++) ph[e] = (int32_t)phi<SM>(p, f, u0 + e * p.DW32);
+                #pragma unroll
+                for (int j = 0; j < G; j++) {
+                    int32_t w = ph[j + 1] - ph[j];
+                    if (I32) acc[j] += (typename Acc<I32>::T)w * (typename Acc<I32>::T)xv;
+                    else sum[j] += (int64_t)w * (int64_t)xv;
+                }
+            }
+        }
+        if (I32 && ++cnt == p.wint) {
+            #pragma unroll
+            for (int j = 0; j < G; j++) { sum[j] += acc[j]; acc[j] = 0; }
+            cnt = 0;
+        }
+        rel0 += d; rel1 -= d;
+        if (rel0 < 0) { rel0 += A2; c0++; } else if (rel0 >= A2) { rel0 -= A2; c0--; }
+        if (rel1 < 0) { rel1 += A2; c1--; } else if (rel1 >= A2) { rel1 -= A2; c1++; }
+    }
+    for (int j = 0; j < G; j++)
+        if (k + j < p.ndet) y[(size_t)a * p.ndet + k + j] = sum[j] + acc[j];
+}
+
+template <int G>
+__global__ void fwd_strip_grp_kernel(Pd p, const int32_t *x, const int32_t *xT, int64_t *y)
+{
+    const int a = blockIdx.x, k = (blockIdx.y * FBS + threadIdx.x) * G;
+    if (k >= p.ndet) return;
+    const int64_t *s = p.fr + (size_t)FSLOT * a;
+    bool sm = ((s[F_RMN] | s[F_RMX]) >> 32) == 0;
+    if (p.wint) { if (sm) fwd_strip_grp<G, true, true>(p, a, k, x, xT, y); else fwd_strip_grp<G, false, true>(p, a, k, x, xT, y); }
+    else { if (sm) fwd_strip_grp<G, true, false>(p, a, k, x, xT, y); else fwd_strip_grp<G, false, false>(p, a, k, x, xT, y); }
+}
+
 /* one voxel, one angle. t = Tb + trel, Tb (tile origin) is per angle and block, trel is int32.
  * XA = Tb - R - E0 (int64), E0T = (int32)(E0 - Tb): positions relative to the voxel are small, so
  * the int32 wrap-around arithmetic is exact. */
@@ -623,9 +687,11 @@ __global__ void __launch_bounds__(FBS) fwd_fast_v_kernel(Pd p, const int32_t *x,
     __shared__ int32_t ts[12 * NB];
     __shared__ int32_t pw0[2][NB][VC];
     __shared__ int32_t kk0[2][VC];
+    __shared__ int32_t st[2][FBS];   /* st[b][k]: first voxel j of chunk b with kk[j] >= k - NB + 1 (VC if none) */
     int buf = 0;
     const int a = blockIdx.x, kt = blockIdx.y * FBS, tid = threadIdx.x;
     for (int i = tid; i < 12 * NB; i += FBS) ts[i] = p.tab[(size_t)12 * NB * a + i];
+    st[0][tid] = VC; st[1][tid] = VC;
     __syncthreads();
     const int32_t *tb = ts;
     const int32_t one = (int32_t)((int64_t)1 << p.W);
@@ -649,7 +715,7 @@ __global__ void __launch_bounds__(FBS) fwd_fast_v_kernel(Pd p, const int32_t *x,
             const int32_t *xl = (rows ? x + (size_t)l * p.xs0 : xT + (size_t)l * p.xs1) + FP;
             uint32_t zs = (uint32_t)rel0 + (uint32_t)(cl0 - (int)c0) * (uint32_t)A2 + (uint32_t)p.DW;   /* t - lo + DW of voxel cl0, mod 2^32 */
             for (int cb = cl0; cb <= cl1; cb += VC) {
-                int32_t (*pw)[VC] = pw0[buf]; int32_t *kk = kk0[buf]; buf ^= 1;
+                int32_t (*pw)[VC] = pw0[buf]; int32_t *kk = kk0[buf]; int32_t *sb = st[buf]; buf ^= 1;
                 for (int v = tid; v < VC; v += FBS) {
                     int c = cb + v;
                     int k0 = 0x7fffffff;
@@ -657,6 +723,11 @@ __global__ void __launch_bounds__(FBS) fwd_fast_v_kernel(Pd p, const int32_t *x,
                         int q; uint32_t rem;
                         split<P2>(p, zs + (uint32_t)(c - cl0) * (uint32_t)A2, q, rem);
                         k0 = q - NB;
+                        if (v > 0) {   /* bins i in [q1, q - 1], q1 from voxel c - 1, have their first voxel at c */
+                            int q1; uint32_t rem1;
+                            split<P2>(p, zs + (uint32_t)(c - 1 - cl0) * (uint32_t)A2, q1, rem1);
+                            for (int i = q1 < 0 ? 0 : q1; i < q && i < FBS; i++) sb[i] = v;
+                        }
                         int32_t xv = __ldg(xl + (mir ? nc - 1 - c : c));
                         int pv; int32_t xn, prev = 0;
                         fpiece(tb, ffrac(p, rem), pv, xn);
@@ -670,9 +741,9 @@ __global__ void __launch_bounds__(FBS) fwd_fast_v_kernel(Pd p, const int32_t *x,
                     kk[v] = k0;
                 }
                 __syncthreads();
-                int jl = 0, jh = VC;   /* first j with kk[j] >= k - NB + 1 */
-                while (jl < jh) { int m = (jl + jh) >> 1; if (kk[m] >= k - (NB - 1)) jh = m; else jl = m + 1; }
-                for (int j = jl; j < VC && kk[j] <= k; j++) acc += pw[k - kk[j]][j];
+                int j = k - (NB - 1) <= kk[0] ? 0 : sb[k];   /* first j with kk[j] >= k - NB + 1 */
+                for (; j < VC && kk[j] <= k; j++) acc += pw[k - kk[j]][j];
+                sb[k] = VC;
             }
         }
         rel0 += d; rel1 -= d;
@@ -829,10 +900,26 @@ static int wint_calc(const int64_t *plan, const Host *h, int fwd, int64_t vmax, 
     }
 }
 
+/* STRIP forward: bins per thread, 1, 2 or 4. Fine bins (DW <= R, R = the largest half footprint) share the line
+ * walk over 4 bins; bins up to 2 R share it over 2. Each extra bin costs one MAC per voxel of the union window, so
+ * coarse bins stay at 1 (measured: 4 bins at DW = 8 voxels is 3.7x slower). Needs (G + 1) DW + 64 R < 2^31. */
+static int grp_calc(const int64_t *plan, const Host *h)
+{
+    const int64_t *fr = plan + plan[H_OFFF];
+    int64_t rmax = 0;
+    int a, g;
+    if (h->kind != CS_STRIP) return 1;
+    for (a = 0; a < h->nangle; a++)
+        if (fr[(size_t)FSLOT * a + F_R] > rmax) rmax = fr[(size_t)FSLOT * a + F_R];
+    g = h->DW <= rmax ? 4 : (h->DW <= 2 * rmax ? 2 : 1);
+    while (g > 1 && (g + 1) * h->DW + 64 * rmax >= ((int64_t)1 << 31)) g /= 2;
+    return g;
+}
+
 static int run(const int64_t *plan, const void *in, void *out, int fwd)
 {
     Host h;
-    int err = hload(plan, &h), ret = 0;
+    int err = hload(plan, &h), ret = 0, grp = 1;
     int64_t bnd[2], top, nv, i, nin, nout, vmax = 0;
     int64_t *dfr = NULL, *dout = NULL;
     uint8_t *dmask = NULL;
@@ -903,6 +990,7 @@ static int run(const int64_t *plan, const void *in, void *out, int fwd)
         dim3 pb(32, 8), pg((h.n1 + 31) / 32, (h.n0 + 31) / 32);
         prep_kernel<<<pg, pb>>>(h.n0, h.n1, p.xs0, p.xs1, din, dmask, dxm, dxT);
         cudaEventRecord(e2);
+        grp = grp_calc(plan, &h);
         dim3 fg(h.nangle, (h.ndet + FBS - 1) / FBS);
         if (h.ndet < 32) fg = dim3((unsigned)(((int64_t)h.nangle * h.ndet + FBS - 1) / FBS), 1);
         if (h.kind == CS_STRIP_FAST && p.wint > 0 && h.ndet >= 32 && (int64_t)(FBS + NBT + 2) * h.DW < ((int64_t)1 << 32)) {
@@ -913,6 +1001,10 @@ static int run(const int64_t *plan, const void *in, void *out, int fwd)
             else if (NBT == 3) fwd_fast_kernel<3><<<fg, FBS>>>(p, dxm, dxT, dout);
             else if (NBT == 4) fwd_fast_kernel<4><<<fg, FBS>>>(p, dxm, dxT, dout);
             else fwd_fast_kernel<8><<<fg, FBS>>>(p, dxm, dxT, dout);
+        } else if (h.kind == CS_STRIP && grp > 1 && h.ndet >= 32) {
+            dim3 gg(h.nangle, (h.ndet + FBS * grp - 1) / (FBS * grp));
+            if (grp == 2) fwd_strip_grp_kernel<2><<<gg, FBS>>>(p, dxm, dxT, dout);
+            else fwd_strip_grp_kernel<4><<<gg, FBS>>>(p, dxm, dxT, dout);
         } else if (h.kind == CS_STRIP) fwd_kernel<CS_STRIP><<<fg, FBS>>>(p, dxm, dxT, dout);
         else if (h.kind == CS_LINE) fwd_kernel<CS_LINE><<<fg, FBS>>>(p, dxm, dxT, dout);
         else if (h.kind == CS_JOSEPH) fwd_kernel<CS_JOSEPH><<<fg, FBS>>>(p, dxm, dxT, dout);

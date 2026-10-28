@@ -517,3 +517,18 @@ model against the pixelised model; ours is fixed-point agreement with it.
 Smooth phantom: ASTRA 1e-5 .. 1e-3. Weak spots of ours: forward with fine
 bins (17 ms at w = 0.5 vs ASTRA 4.3) and strip_fast forward at coarse bins.
 One phantom seed; best of 3; shared machine.
+
+## Round 16: CUDA forward, fine bins and the strip_fast start table
+
+- STRIP forward: G consecutive bins per thread share one line walk and the
+  voxel's G+1 edge values (G = 4 if DW <= R_max, 2 if DW <= 2 R_max, else 1).
+  N = 1024, sharp phantom, W = 14, kernel ms: w = 0.5 19.0 -> 12.6, w = 1
+  9.8 -> 8.2, w >= 2 unchanged (ASTRA S = 1: 4.4 at w = 0.5).
+- strip_fast voxel-major forward: per-chunk start table instead of a binary
+  search: 10-16%. Ablation at w = 0.5: the line walk alone is 4 ms of 14;
+  per-voxel weights and the gather are the rest. This kernel only runs for
+  w <= ~1 (uint32 positions); at w >= 2 strip_fast forward is the
+  bin-major kernel, which is the one slower than strip at coarse bins.
+- Gates quick and full (also with CELLSPLIT_NO_I32=1), racecheck, synccheck,
+  memcheck clean; no ATOM/RED. The GPU was shared (50-100% busy) during
+  this round: absolute ms swing ~2x; the ratios are within one process.
