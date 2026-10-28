@@ -19,7 +19,7 @@ enum { F_CQ, F_SQ, F_R, F_r, F_MN, F_MX, F_RMN, F_RMX, F_HMX, F_SPAN, F_E0, F_RJ
 
 /* 'fast' kind tables, one per angle (oracle/fast_tomo2d.py) */
 #define FB 16
-struct FTs { int np, nb; int64_t s[5], h[4], *tab; };
+struct FTs { int np, nb; int64_t s[5], M[4]; int32_t *tab; };
 
 typedef struct {
     int n0, n1, kind, G, W, K, grid, nangle, ndet, nrow;
@@ -68,7 +68,7 @@ static int check_args(int n0, int n1, const void *mask_unused, int kind, int G, 
 {
     (void)mask_unused;
     if (n0 < 1 || n1 < 1 || kind < CS_STRIP || kind > CS_STRIP_FAST) return CS_ERR_ARG;
-    if (kind == CS_STRIP_FAST && W > 24) return CS_ERR_ARG;
+    if (kind == CS_STRIP_FAST && (W > 14 || G > 32)) return CS_ERR_ARG;
     if (G < 8 || W < 8 || W > 30 || G + W > 56) return CS_ERR_ARG;
     return 0;
 }
@@ -126,7 +126,9 @@ static int64_t chord2(const P *p, const Fr *f, int64_t u2)
     return f->HMX;
 }
 
-/* ---- CS_STRIP_FAST: per-angle piecewise quadratic of the in-bin offset ---- */
+/* ---- CS_STRIP_FAST: per-angle piecewise quadratic of the in-bin offset (oracle/fast_tomo2d.py v2) ---- */
+
+typedef char cs_arith_shift_check[((-1) >> 1) == -1 ? 1 : -1];
 
 static int64_t fmod_pos(int64_t a, int64_t b) /* b > 0 */
 {
@@ -143,10 +145,20 @@ static void ft_free(P *p)
     p->ft = NULL;
 }
 
+/* floor((2 n + d) / (2 d)), d > 0: round half up of n / d */
+static __int128 rnd128(__int128 n, __int128 d)
+{
+    __int128 m = 2 * n + d, q = m / (2 * d);
+    if (m % (2 * d) < 0) q--;
+    return q;
+}
+
 static int ft_make(P *p)
 {
     int a, i, j, q, n;
     int64_t DW = p->DW, one = (int64_t)1 << FB;
+    P p24 = *p;
+    p24.W = 24;
     p->ft = (struct FTs *)calloc((size_t)p->nangle, sizeof(struct FTs));
     if (p->ft == NULL) return CS_ERR_SPACE;
     for (a = 0; a < p->nangle; a++) {
@@ -154,6 +166,8 @@ static int ft_make(P *p)
         struct FTs *t = p->ft + a;
         int64_t av[3], cuts[5];
         getfr(p, a, &f);
+        f.RMN = f.mn ? ((int64_t)1 << (24 + p->K)) / f.mn : 0;
+        f.RMX = ((int64_t)1 << (24 + p->K)) / f.mx;
         av[0] = 2 * f.R; av[1] = f.R + f.r; av[2] = f.R - f.r;
         n = 1; cuts[0] = 0;
         for (i = 0; i < 3; i++) {
@@ -167,19 +181,27 @@ static int ft_make(P *p)
         cuts[n++] = one;
         t->np = n - 1;
         t->nb = (int)((2 * f.R) / DW + 2);
-        t->tab = (int64_t *)malloc((size_t)t->np * (size_t)(t->nb + 1) * 3 * sizeof(int64_t));
+        t->tab = (int32_t *)malloc((size_t)t->np * (size_t)(t->nb + 1) * 3 * sizeof(int32_t));
         if (t->tab == NULL) { ft_free(p); return CS_ERR_SPACE; }
         for (q = 0; q < t->np; q++) {
-            int64_t s = cuts[q], e = cuts[q + 1], h = (e - s) / 2;
-            t->s[q] = s; t->h[q] = h;
+            int64_t s = cuts[q], e = cuts[q + 1], L = e - s, M = ((int64_t)1 << 31) / L, F1 = s + L / 2;
+            int64_t x1 = ((F1 - s) * M) >> 16, x2 = ((e - s) * M) >> 16;
+            t->s[q] = s; t->M[q] = M;
             for (j = 0; j <= t->nb; j++) {
-                int64_t *c = t->tab + ((size_t)q * (t->nb + 1) + j) * 3, u0 = (int64_t)j * DW - f.R;
-                int64_t P0 = phi(p, &f, u0 - (int64_t)(((__int128)s * DW) >> FB));
-                if (h < 1) { c[0] = P0; c[1] = 0; c[2] = 0; }
+                int32_t *c = t->tab + ((size_t)q * (t->nb + 1) + j) * 3;
+                int64_t u0 = (int64_t)j * DW - f.R, sh = 24 - p->W, hf = (int64_t)1 << (sh - 1);
+                int64_t P0 = (phi(&p24, &f, u0 - (int64_t)(((__int128)s * DW) >> FB)) + hf) >> sh;
+                if (L < 2) { c[0] = (int32_t)P0; c[1] = 0; c[2] = 0; }
                 else {
-                    int64_t P1 = phi(p, &f, u0 - (int64_t)(((__int128)(s + h) * DW) >> FB));
-                    int64_t P2 = phi(p, &f, u0 - (int64_t)(((__int128)(s + 2 * h) * DW) >> FB));
-                    c[0] = P0; c[1] = 4 * P1 - 3 * P0 - P2; c[2] = P0 - 2 * P1 + P2;
+                    int64_t P1 = (phi(&p24, &f, u0 - (int64_t)(((__int128)F1 * DW) >> FB)) + hf) >> sh;
+                    int64_t P2 = (phi(&p24, &f, u0 - (int64_t)(((__int128)e * DW) >> FB)) + hf) >> sh;
+                    /* b = Bn / Bd, a = (P1 - P0) / x1 - b x1, exact */
+                    __int128 Bn = (__int128)(P2 - P0) * x1 - (__int128)(P1 - P0) * x2;
+                    __int128 Bd = (__int128)x1 * x2 * (x2 - x1);
+                    __int128 an = (__int128)(P1 - P0) * Bd - Bn * x1 * x1, ad = (__int128)x1 * Bd;
+                    c[0] = (int32_t)P0;
+                    c[1] = (int32_t)rnd128(an * 32768, ad);
+                    c[2] = (int32_t)rnd128(Bn * ((__int128)1 << 30), Bd);
                 }
             }
         }
@@ -200,21 +222,21 @@ static int64_t fast_w(const P *p, const Fr *f, int64_t t, int64_t k)
 {
     const struct FTs *ft = f->ft;
     int64_t DW = p->DW, one = (int64_t)1 << p->W, Em = fmod_pos(f->E0, DW);
-    int64_t q = t - Em - f->R, k0 = floordiv(q, DW), rem = q - k0 * DW, F, j, x, h, lo = 0, hi = 0, i;
-    const int64_t *tb;
+    int64_t q = t - Em - f->R, k0 = floordiv(q, DW), rem = q - k0 * DW, F, j, xn, lo = 0, hi = 0, i;
+    const int32_t *tb;
     int pc = 0;
     F = DW < ((int64_t)1 << 46) ? (rem << FB) / DW : (int64_t)(((__int128)rem << FB) / DW);
     j = (f->E0 - Em) / DW + k - k0;
     if (j < 0 || j >= ft->nb) return 0;
     while (pc < ft->np - 1 && F >= ft->s[pc + 1]) pc++;
-    x = F - ft->s[pc]; h = ft->h[pc];
+    xn = ((F - ft->s[pc]) * ft->M[pc]) >> 16;
     tb = ft->tab + (size_t)pc * (ft->nb + 1) * 3;
     for (i = 1; i <= j + 1; i++) {
         int64_t v;
         if (i == ft->nb) v = one;
         else {
-            v = tb[3 * i];
-            if (h > 0) v += floordiv(x * (tb[3 * i + 1] * h + tb[3 * i + 2] * x), 2 * h * h);
+            int32_t m = (int32_t)((xn * tb[3 * i + 2]) >> 15);
+            v = tb[3 * i] + (int32_t)((xn * (tb[3 * i + 1] + m)) >> 15);
             if (v < hi) v = hi;
             if (v > one) v = one;
         }

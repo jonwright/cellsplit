@@ -96,19 +96,17 @@ static int i16_interval(const P *p, const int64_t *plan, int64_t vmax, int ops)
     return (int)(nsafe / ops > 1000000 ? 1000000 : nsafe / ops);
 }
 
-/* ---- CS_STRIP_FAST (oracle/fast_tomo2d.py): per-angle tables in vectors. Lanes = 16 voxels of a row; per
+/* ---- CS_STRIP_FAST (oracle/fast_tomo2d.py v2): per-angle tables in vectors. Lanes = 16 voxels of a row; per
  * voxel F = floor(rem 2^16 / DW) (double: exact for DW < 2^30, see at_make), piece = 3 compares,
- * edges j = 1 .. NB - 1: P0 + floor(x (D1 h + D2 x) / (2 h^2)) in int64 lanes (8 + 8), the floor
- * from a double quotient and one exact correction, then the clamped running max; w_j = Phi_{j+1} - Phi_j. ---- */
+ * xn = ((F - s) M) >> 16, edges j = 1 .. NB - 1: c0 + ((xn (c1 + ((xn c2) >> 15))) >> 15) in int32 lanes
+ * (c's by vpermd from the piece index), the clamped running max; w_j = Phi_{j+1} - Phi_j. ---- */
 #define NBF 8
 typedef struct {
     int32_t brk[16];        /* breakpoints 1..3 of the pieces (INT32_MAX when unused) */
-    int32_t s[16];          /* piece starts, lanes 0..3 */
-    double dv[8];           /* 2 h^2 per piece (2 for a constant piece), lanes 0..3 */
-    double rdv[8];          /* 1 / (2 h^2) */
-    double a[NBF - 1][8];   /* edge j: lanes 0..3 D1 h, lanes 4..7 D2 (all exact in double) */
-    double b[NBF - 1][8];   /* edge j: lanes 0..3 P0 (2^W from the edge nb on) */
-    double oneW;
+    int32_t sM[16];         /* lanes 0..3: piece starts, lanes 4..7: M */
+    int32_t c[NBF - 1][16]; /* edge j: lanes 0..3 c0 (2^W from the edge nb on), 4..7 c1, 8..11 c2 */
+    int32_t oneW;           /* 2^W */
+    int32_t pw;             /* DW = 2^pw: F = rem shifted by pw - 16 (no double conversion); -1 otherwise */
     double rf;              /* 2^16 / DW */
 } __attribute__((aligned(64))) AT;
 
@@ -128,21 +126,20 @@ static AT *at_make(const P *p)
         for (q = 0; q < 16; q++) o->brk[q] = INT32_MAX;
         for (q = 0; q < t->np; q++) {
             if (q > 0) o->brk[q - 1] = (int32_t)t->s[q];
-            o->s[q] = (int32_t)t->s[q];
-            o->dv[q] = t->h[q] > 0 ? 2.0 * (double)(t->h[q] * t->h[q]) : 2.0;
-            o->rdv[q] = 1.0 / o->dv[q];
+            o->sM[q] = (int32_t)t->s[q];
+            o->sM[q + 4] = (int32_t)t->M[q];
         }
-        for (; q < 4; q++) { o->dv[q] = 2.0; o->rdv[q] = 0.5; }
         for (j = 1; j < NBF; j++)
             for (q = 0; q < 4; q++) {
-                int64_t d1h = 0, d2 = 0, p0 = (int64_t)1 << p->W;
+                int32_t c0 = (int32_t)((int64_t)1 << p->W), c1 = 0, c2 = 0;
                 if (j < t->nb && q < t->np) {
-                    const int64_t *c = t->tab + ((size_t)q * (t->nb + 1) + j) * 3;
-                    p0 = c[0]; d1h = c[1] * t->h[q]; d2 = c[2];
+                    const int32_t *c = t->tab + ((size_t)q * (t->nb + 1) + j) * 3;
+                    c0 = c[0]; c1 = c[1]; c2 = c[2];
                 }
-                o->a[j - 1][q] = (double)d1h; o->a[j - 1][q + 4] = (double)d2; o->b[j - 1][q] = (double)p0;
+                o->c[j - 1][q] = c0; o->c[j - 1][q + 4] = c1; o->c[j - 1][q + 8] = c2;
             }
-        o->oneW = (double)((int64_t)1 << p->W);
+        o->oneW = (int32_t)((int64_t)1 << p->W);
+        o->pw = (p->DW & (p->DW - 1)) == 0 ? __builtin_ctzll((unsigned long long)p->DW) : -1;
         o->rf = 65536.0 / (double)p->DW;
     }
     return at;
@@ -151,40 +148,33 @@ static AT *at_make(const P *p)
 /* rem: the offset in the first bin (0 <= rem < DW, int32 lanes); w[0 .. NB-1]: the weights (int32 lanes) */
 AI void fastw(const AT *t, V rem, int NB, V *w)
 {
-    __m512d rf = _mm512_set1_pd(t->rf), bias = _mm512_set1_pd(0x1p-33);
-    __m256i Fl = _mm512_cvttpd_epi32(_mm512_fmadd_pd(_mm512_cvtepi32_pd(_mm512_castsi512_si256(rem)), rf, bias));
-    __m256i Fh = _mm512_cvttpd_epi32(_mm512_fmadd_pd(_mm512_cvtepi32_pd(_mm512_extracti64x4_epi64(rem, 1)), rf, bias));
-    V F = _mm512_inserti64x4(_mm512_castsi256_si512(Fl), Fh, 1), pv = vzero(), x;
-    __m512d one64 = _mm512_set1_pd(t->oneW), one1 = _mm512_set1_pd(1.0), zero = _mm512_setzero_pd();
-    __m256i wh[NBF][2];
-    int h, j;
+    V F, pv = vzero(), xn, one = set1(t->oneW), prev = vzero();
+    if (t->pw >= 0) {
+        F = t->pw >= 16 ? _mm512_srl_epi32(rem, _mm_cvtsi32_si128(t->pw - 16)) : _mm512_sll_epi32(rem, _mm_cvtsi32_si128(16 - t->pw));
+    } else {
+        __m512d rf = _mm512_set1_pd(t->rf), bias = _mm512_set1_pd(0x1p-33);
+        __m256i Fl = _mm512_cvttpd_epi32(_mm512_fmadd_pd(_mm512_cvtepi32_pd(_mm512_castsi512_si256(rem)), rf, bias));
+        __m256i Fh = _mm512_cvttpd_epi32(_mm512_fmadd_pd(_mm512_cvtepi32_pd(_mm512_extracti64x4_epi64(rem, 1)), rf, bias));
+        F = _mm512_inserti64x4(_mm512_castsi256_si512(Fl), Fh, 1);
+    }
+    V sM = _mm512_load_si512((const void *)t->sM), four = set1(4), p4, p8;
+    int j;
     pv = _mm512_mask_add_epi32(pv, _mm512_cmpge_epi32_mask(F, set1(t->brk[0])), pv, set1(1));
     pv = _mm512_mask_add_epi32(pv, _mm512_cmpge_epi32_mask(F, set1(t->brk[1])), pv, set1(1));
     pv = _mm512_mask_add_epi32(pv, _mm512_cmpge_epi32_mask(F, set1(t->brk[2])), pv, set1(1));
-    x = _mm512_sub_epi32(F, _mm512_permutexvar_epi32(pv, _mm512_load_si512((const void *)t->s)));
-    for (h = 0; h < 2; h++) {
-        V p64 = _mm512_cvtepu32_epi64(h ? _mm512_extracti64x4_epi64(pv, 1) : _mm512_castsi512_si256(pv));
-        V p4 = _mm512_add_epi64(p64, _mm512_set1_epi64(4));
-        __m512d xd = _mm512_cvtepi32_pd(h ? _mm512_extracti64x4_epi64(x, 1) : _mm512_castsi512_si256(x));
-        __m512d dv = _mm512_permutexvar_pd(p64, _mm512_load_pd((const void *)t->dv));
-        __m512d rd = _mm512_permutexvar_pd(p64, _mm512_load_pd((const void *)t->rdv)), prev = zero;
-        for (j = 1; j < NB; j++) {
-            __m512d A = _mm512_load_pd((const void *)t->a[j - 1]), B = _mm512_load_pd((const void *)t->b[j - 1]);
-            __m512d d1h = _mm512_permutexvar_pd(p64, A), d2 = _mm512_permutexvar_pd(p4, A), p0 = _mm512_permutexvar_pd(p64, B);
-            /* N = x (D1 h + D2 x) = Nh + Nl exactly (fma); q = floor(N / dv) from the double quotient, then
-             * r = N - q dv exactly (the fma is exact: the result is a small integer) and one step each way */
-            __m512d T = _mm512_fmadd_pd(d2, xd, d1h), Nh = _mm512_mul_pd(xd, T), Nl = _mm512_fmsub_pd(xd, T, Nh);
-            __m512d q = _mm512_roundscale_pd(_mm512_mul_pd(Nh, rd), _MM_FROUND_TO_NEG_INF | _MM_FROUND_NO_EXC), r, cur;
-            r = _mm512_add_pd(_mm512_fnmadd_pd(q, dv, Nh), Nl);
-            q = _mm512_mask_sub_pd(q, _mm512_cmp_pd_mask(r, zero, _CMP_LT_OQ), q, one1);
-            q = _mm512_mask_add_pd(q, _mm512_cmp_pd_mask(r, dv, _CMP_GE_OQ), q, one1);
-            cur = _mm512_min_pd(_mm512_max_pd(_mm512_add_pd(q, p0), prev), one64);
-            wh[j - 1][h] = _mm512_cvtpd_epi32(_mm512_sub_pd(cur, prev));
-            prev = cur;
-        }
-        wh[NB - 1][h] = _mm512_cvtpd_epi32(_mm512_sub_pd(one64, prev));
+    xn = _mm512_srli_epi32(_mm512_mullo_epi32(_mm512_sub_epi32(F, _mm512_permutexvar_epi32(pv, sM)),
+                           _mm512_permutexvar_epi32(_mm512_add_epi32(pv, four), sM)), 16);
+    p4 = _mm512_add_epi32(pv, four); p8 = _mm512_add_epi32(p4, four);
+    for (j = 1; j < NB; j++) {
+        V C = _mm512_load_si512((const void *)t->c[j - 1]), cur, m, v;
+        m = _mm512_srai_epi32(_mm512_mullo_epi32(xn, _mm512_permutexvar_epi32(p8, C)), 15);
+        v = _mm512_srai_epi32(_mm512_mullo_epi32(xn, _mm512_add_epi32(_mm512_permutexvar_epi32(p4, C), m)), 15);
+        v = _mm512_add_epi32(v, _mm512_permutexvar_epi32(pv, C));
+        cur = _mm512_min_epi32(_mm512_max_epi32(v, prev), one);
+        w[j - 1] = _mm512_sub_epi32(cur, prev);
+        prev = cur;
     }
-    for (j = 0; j < NB; j++) w[j] = _mm512_inserti64x4(_mm512_castsi256_si512(wh[j][0]), wh[j][1], 1);
+    w[NB - 1] = _mm512_sub_epi32(one, prev);
 }
 
 /* per-angle constants broadcast to vectors */
@@ -382,7 +372,9 @@ AI void bchunk(const BK *b, int kind, int NB, int sm, int win, int dec, int i16,
         } else {
             V u = _mm512_sub_epi32(_mm512_sub_epi32(vzero(), c->R), rem), w[4];
             int j;
-            if (kind == CS_STRIP) {
+            if (kind == CS_STRIP_FAST) {
+                fastw(c->at, rem, NB, w);
+            } else if (kind == CS_STRIP) {
                 V prev = phi_v(u, c, sm);
                 for (j = 0; j < NB; j++) {
                     V cur;
@@ -566,7 +558,7 @@ static int back_core(const AT *at, const int64_t *plan, const int32_t *y, int64_
     b.n0 = p.n0; b.n1 = p.n1; b.ndet = p.ndet; b.nangle = p.nangle; b.kind = p.kind; b.W = p.W; b.K = p.K;
     b.DW = p.DW; b.fr = plan + plan[H_OFFF]; b.mask = p.mask; b.x = x;
     b.usewin = CS_WIN && p.ndet >= 64;
-    b.wint = p.kind == CS_STRIP_FAST ? 0 : i16_interval(&p, plan, ymax, (p.kind == CS_STRIP || p.kind == CS_LINE) && b.nb_bins > 2 ? 2 : 1);
+    b.wint = i16_interval(&p, plan, ymax, (p.kind == CS_STRIP || p.kind == CS_LINE || p.kind == CS_STRIP_FAST) && b.nb_bins > 2 ? 2 : 1);
     b.ystride = p.ndet + BP + (b.usewin ? YR : BP);
     ys = (size_t)b.ystride * p.nangle + 64;
     yp = (int32_t *)calloc(ys, sizeof(int32_t));
@@ -802,6 +794,8 @@ typedef struct {
     const AT *at;
     const int32_t *xm;
     int64_t *y;
+    int i32;                /* |x| 2^W 16 < 2^31: int32 products and run sums */
+    int W;
 } FF;
 
 static void fwd_fast_angle(const FF *f, int a, int64_t *acc)
@@ -853,10 +847,77 @@ static void fwd_fast_angle(const FF *f, int a, int64_t *acc)
     memcpy(f->y + (size_t)a * f->ndet, ya, sizeof(int64_t) * (size_t)f->ndet);
 }
 
+/* Same output, for an angle with |2 Cq| <= DW (k0 of consecutive voxels differs by 0 or 1) and |x| 2^W 16 < 2^31:
+ * lanes = 16 voxels of a row in order of increasing position (reversed lanes when Cq < 0). Products w_j x in
+ * int32; per j an inclusive prefix sum over the lanes (4 shifts), the prefix values at the last lane of every
+ * run of equal k0 compressed to the front, differenced = the run sums, added at consecutive bins k0(0) + j + i. */
+static void fwd_fast_angle2(const FF *f, int a, int64_t *acc)
+{
+    const int64_t *s = f->fr + (size_t)FSLOT * a;
+    int64_t Cq = s[F_CQ], Sq = s[F_SQ], R = s[F_R], E0 = s[F_E0], DW = f->DW;
+    int rev = Cq < 0, nch = (f->c1 - f->c0) / 16 + 1;
+    int64_t st = 2 * (rev ? -Cq : Cq), st16 = 16 * st;
+    int64_t qs16 = floordiv(st16, DW), rs16 = st16 - qs16 * DW;
+    int NB = (int)(2 * R / DW + 2), r, ch, l, j;
+    int32_t qd[16], rd[16];
+    V vqd, vrd, DWv = set1((int32_t)DW), zero = vzero();
+    V ridx = _mm512_setr_epi32(15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0);
+    int64_t *ya = acc + NBF;
+    for (l = 0; l < 16; l++) {
+        int64_t d = st * l, q = floordiv(d, DW);
+        qd[l] = (int32_t)q; rd[l] = (int32_t)(d - q * DW);
+    }
+    vqd = _mm512_loadu_si512((const void *)qd); vrd = _mm512_loadu_si512((const void *)rd);
+    memset(acc, 0, sizeof(int64_t) * (size_t)(f->ndet + 2 * NBF));
+    for (r = f->r0; r <= f->r1; r++) {
+        int cs = rev ? f->c0 + 16 * (nch - 1) + 15 : f->c0;
+        int64_t t = (int64_t)(2 * cs - (f->n1 - 1)) * Cq + (int64_t)((f->n0 - 1) - 2 * r) * Sq;
+        int64_t num = t - E0 - R, k0 = floordiv(num, DW), rem = num - k0 * DW;
+        const int32_t *xr = f->xm + (size_t)r * f->xs;
+        for (ch = 0; ch < nch; ch++) {
+            int c = rev ? f->c0 + 16 * (nch - 1 - ch) : f->c0 + 16 * ch;
+            V xv = _mm512_loadu_si512((const void *)(xr + c));
+            if (_mm512_test_epi32_mask(xv, xv)) {
+                V remv = _mm512_add_epi32(set1((int32_t)rem), vrd), kv, w[NBF], kn;
+                __mmask16 m = _mm512_cmpge_epu32_mask(remv, DWv), me;
+                int64_t kc = k0 < -((int64_t)1 << 30) ? -((int64_t)1 << 30) : (k0 > ((int64_t)1 << 30) ? ((int64_t)1 << 30) : k0);
+                int n, D0;
+                if (rev) xv = _mm512_permutexvar_epi32(ridx, xv);
+                remv = _mm512_mask_sub_epi32(remv, m, remv, DWv);
+                kv = _mm512_mask_add_epi32(_mm512_add_epi32(set1((int32_t)kc), vqd), m, _mm512_add_epi32(set1((int32_t)kc), vqd), set1(1));
+                kv = _mm512_min_epi32(_mm512_max_epi32(kv, set1(-NBF)), set1(f->ndet));
+                kn = _mm512_alignr_epi32(kv, kv, 1);
+                me = (__mmask16)(_mm512_cmpneq_epi32_mask(kv, kn) | 0x8000);
+                n = _mm_popcnt_u32((unsigned)me);
+                D0 = _mm512_cvtsi512_si32(kv);
+                fastw(f->at + a, remv, NB, w);
+                for (j = 0; j < NB; j++) {
+                    V P = _mm512_mullo_epi32(w[j], xv), S;
+                    int64_t *dst = ya + D0 + j;
+                    __mmask8 mlo = (__mmask8)(n >= 8 ? 0xff : (1 << n) - 1), mhi = (__mmask8)(n > 8 ? (1 << (n - 8)) - 1 : 0);
+                    P = _mm512_add_epi32(P, _mm512_alignr_epi32(P, zero, 15));
+                    P = _mm512_add_epi32(P, _mm512_alignr_epi32(P, zero, 14));
+                    P = _mm512_add_epi32(P, _mm512_alignr_epi32(P, zero, 12));
+                    P = _mm512_add_epi32(P, _mm512_alignr_epi32(P, zero, 8));
+                    P = _mm512_maskz_compress_epi32(me, P);
+                    S = _mm512_sub_epi32(P, _mm512_alignr_epi32(P, zero, 15));
+                    _mm512_mask_storeu_epi64((void *)dst, mlo, _mm512_add_epi64(_mm512_maskz_loadu_epi64(mlo, (const void *)dst),
+                        _mm512_cvtepi32_epi64(_mm512_castsi512_si256(S))));
+                    if (mhi) _mm512_mask_storeu_epi64((void *)(dst + 8), mhi, _mm512_add_epi64(_mm512_maskz_loadu_epi64(mhi, (const void *)(dst + 8)),
+                        _mm512_cvtepi32_epi64(_mm512_extracti64x4_epi64(S, 1))));
+                }
+            }
+            k0 += qs16; rem += rs16;
+            if (rem >= DW) { rem -= DW; k0++; }
+        }
+    }
+    memcpy(f->y + (size_t)a * f->ndet, ya, sizeof(int64_t) * (size_t)f->ndet);
+}
+
 static int fwd_fast(const P *p, const int64_t *plan, const int32_t *x, int64_t *y, int nthreads, const AT *at)
 {
     FF f;
-    int64_t bnd[2], v, bad = 0;
+    int64_t bnd[2], v, bad = 0, xmax = 0;
     int a, r, c, nt = nthr(nthreads);
     int32_t *xm;
     const int64_t *fr = plan + plan[H_OFFF];
@@ -869,8 +930,10 @@ static int fwd_fast(const P *p, const int64_t *plan, const int32_t *x, int64_t *
     for (v = 0; v < (int64_t)p->n0 * p->n1; v++) {
         int64_t xv = x[v];
         bad |= (p->mask[v] && (xv > bnd[0] || xv < -bnd[0]));
+        if (p->mask[v]) { if (xv > xmax) xmax = xv; if (-xv > xmax) xmax = -xv; }
     }
     if (bad) return CS_ERR_RANGE;
+    f.i32 = xmax * 16 * ((int64_t)1 << p->W) < ((int64_t)1 << 31);
     f.n0 = p->n0; f.n1 = p->n1; f.ndet = p->ndet; f.DW = p->DW; f.fr = fr; f.at = at; f.y = y;
     f.r0 = p->n0; f.r1 = -1; f.c0 = p->n1; f.c1 = -1; f.xs = p->n1 + 32;
     for (r = 0; r < p->n0; r++)
@@ -894,7 +957,11 @@ static int fwd_fast(const P *p, const int64_t *plan, const int32_t *x, int64_t *
             int64_t *acc = (int64_t *)malloc(sizeof(int64_t) * ((size_t)p->ndet + 2 * NBF));
             int aa;
             #pragma omp for schedule(dynamic, 1)
-            for (aa = 0; aa < p->nangle; aa++) fwd_fast_angle(&f, aa, acc);
+            for (aa = 0; aa < p->nangle; aa++) {
+                int64_t c2 = 2 * llabs(fr[(size_t)FSLOT * aa + F_CQ]);
+                if (f.i32 && c2 <= p->DW && !getenv("CELLSPLIT_NO_F32")) fwd_fast_angle2(&f, aa, acc);
+                else fwd_fast_angle(&f, aa, acc);
+            }
             free(acc);
         }
     }

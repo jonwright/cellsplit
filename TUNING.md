@@ -385,3 +385,33 @@ forward still scatters per voxel. The per-voxel bookkeeping, not the weight
 formula, dominates; fixed-24 phi was already cheap at 16 lanes. A spec
 designed for SIMD (multiply-shift instead of division, int32 Horner, no
 running max) is the open question.
+
+## Round 11: fast family v2 (int32 multiply-shift) in C; AVX-512 paths
+
+Bit-exact (gates; 0 mismatches in 1200 random calls vs scalar_inc). AVX-512
+back: 16 voxels in int32 lanes, per-piece table entries by vpermd, int16
+dpwssd accumulation when |y| <= 32768. Forward: lanes = 16 voxels, int32
+products, lane prefix sums + compress of equal-bin runs into the per-angle
+row (one writer), when |2Cq| <= DW and max|x| 16 2^W < 2^31; else scalar
+scatter.
+
+perf, one thread, N = 512, W = 14 for every kind, per voxel-angle:
+
+| kind | fwd instr / cycles | back instr / cycles |
+|---|---|---|
+| strip (fixed-24 arithmetic, W = 14) | 23.5 / 12.7 | 13.7 / 7.9 |
+| joseph | 3.7 / 2.1 | 3.4 / 1.7 |
+| strip_fast v2 | 13.8 / 6.9 | 5.7 / 2.9 |
+
+Seconds, W = 14, inputs in [-1000, 1000):
+
+| N | threads | strip fwd / back | joseph fwd / back | strip_fast fwd / back |
+|---|---|---|---|---|
+| 1024 | 1 | 3.63 / 2.22 | 0.574 / 0.456 | 1.91 / 0.806 |
+| 1024 | 48 | 0.081 / 0.048 | 0.016 / 0.011 | 0.045 / 0.019 |
+| 2048 | 1 | 31.0 / 17.8 | 5.18 / 3.77 | 15.4 / 6.50 |
+| 2048 | 48 | 0.638 / 0.377 | 0.123 / 0.085 | 0.343 / 0.144 |
+
+strip_fast is 1.9-2.6x faster than strip and within 1.7x (back) / 3x
+(fwd) of joseph, at 1.3-1.6e-4 of a voxel from exact strip. The forward is
+still limited by the equal-bin run reduction.

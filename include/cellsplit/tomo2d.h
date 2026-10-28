@@ -38,8 +38,8 @@
 #define CS_JOSEPH 3
 #define CS_STRIP_FAST 4   /* 'fast' family v2: per-angle piecewise quadratic of
                              the in-bin offset, int32 evaluation
-                             (oracle/fast_tomo2d.py); requires W <= 14, else
-                             CS_ERR_ARG */
+                             (oracle/fast_tomo2d.py); requires W <= 14 and G <= 32
+                             (its tables use the fixed-24 phi), else CS_ERR_ARG */
 
 #define CS_ERR_ARG (-1)       /* bad size, kind, G, W, NULL pointer */
 #define CS_ERR_SPACE (-2)     /* plan or output buffer too small */
