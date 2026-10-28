@@ -64,7 +64,7 @@ bounded by the plan so that sums stay < 2^63 (see bound()).
 import math
 from fractions import Fraction
 
-STRIP, LINE, NEAREST, JOSEPH = "strip", "line", "nearest", "joseph"
+STRIP, LINE, NEAREST, JOSEPH, STRIP_FAST = "strip", "line", "nearest", "joseph", "strip_fast"
 
 
 def llround(x):
@@ -136,6 +136,9 @@ def weights(fr, kind, t, e0, e1):
             _chord2(fr, e0 + e1 - 2 * t)
     if kind == NEAREST:
         return (1 << fr.W) if e0 <= t < e1 else 0
+    if kind == STRIP_FAST:                # 'fast' family: oracle/fast_tomo2d.py
+        import fast_tomo2d
+        return fast_tomo2d.weight_bin(fr, t, e0, e1)
     if kind == JOSEPH:
         u2 = abs(e0 + e1 - 2 * t)
         return ((2 * fr.mx - u2) * fr.RJ) >> (fr.K + 1) if u2 < 2 * fr.mx else 0

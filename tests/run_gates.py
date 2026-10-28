@@ -8,7 +8,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from backend import get_backend, CSError  # noqa: E402
 from common import Skip  # noqa: E402
 
-GATES = ["bitexact", "operator", "adjoint", "consistency", "conservation", "astra", "sizes", "powder"]
+GATES = ["bitexact", "operator", "adjoint", "consistency", "conservation", "astra", "sizes", "powder", "accuracy"]
 
 
 def main():

@@ -62,7 +62,9 @@ def range_checks(be):
              dict(n0=3, n1=3, ndet=2, G=20, W=30)]
     k = 0
     for s in specs:
-        for kind in (0, 1, 2, 3):
+        for kind in (0, 1, 2, 3, 4):
+            if kind == 4 and s["W"] > 24:      # CS_STRIP_FAST: W <= 24
+                continue
             c = Case(mask=None, kind=kind, geom="grid", theta=th, width=1.0, **s)
             p = c.plan(be)
             bx, by = be.bounds(p)

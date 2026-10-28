@@ -18,7 +18,7 @@ def run(be, full=False):
     rs = np.random.RandomState(9)
     cnt = 0
     for n0, n1, na, G, W in specs:
-        for kind in (0, 1, 2, 3):
+        for kind in (0, 1, 2, 3, 4):
             for geom in ("grid", "frames"):
                 for masked in (False, True):
                     if masked and (geom == "frames" or kind):

@@ -64,7 +64,7 @@ class Case(object):
 
 def make_case(rng, i, max_n=6):
     n0, n1 = rng.randint(1, max_n), rng.randint(1, max_n)
-    kind = i % 3
+    kind = i % 5
     geom = "grid" if (i // 3) % 2 == 0 else "frames"
     G = W = 24 if (i // 6) % 2 == 0 else 12
     r = rng.random()
@@ -140,7 +140,7 @@ def fixed_cases():
     masks = [None, np.zeros(n0 * n1, np.uint8), np.ones(n0 * n1, np.uint8),
              np.array([1, 0, 1, 1, 0, 0, 1, 0, 1, 1, 1, 0], np.uint8)]
     dty = [k / 4.0 for k in range(-10, 11)]
-    for kind in range(4):
+    for kind in range(5):
         for G in (24, 12):
             for mi, m in enumerate(masks):
                 if mi == 3 and G == 12:
@@ -152,6 +152,8 @@ def fixed_cases():
         # widest weights (W = 30: reciprocals above 32 bits) and bin widths that are
         # not powers of two, on both sides of the voxel size (GPU fast paths)
         for G, W, width in ((24, 30, 1.0), (20, 20, 0.37), (20, 20, 2.3), (16, 30, 0.7)):
+            if kind == 4 and W > 24:          # CS_STRIP_FAST: W <= 24
+                continue
             out.append(Case(n0=n0, n1=n1, mask=None, kind=kind, geom="grid", G=G, W=W,
                             theta=list(SPECIAL) + [0.3, 1.1, 2.0, 4.0], ndet=int(12 / width) + 2,
                             width=width))

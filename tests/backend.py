@@ -16,10 +16,10 @@ ROOT = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), 
 sys.path.insert(0, os.path.join(ROOT, "oracle"))
 import fixed_tomo2d as O  # noqa: E402
 
-CS_STRIP, CS_LINE, CS_NEAREST, CS_JOSEPH = 0, 1, 2, 3
+CS_STRIP, CS_LINE, CS_NEAREST, CS_JOSEPH, CS_STRIP_FAST = 0, 1, 2, 3, 4
 CS_ERR_ARG, CS_ERR_SPACE, CS_ERR_RANGE = -1, -2, -3
-KINDS = (O.STRIP, O.LINE, O.NEAREST, O.JOSEPH)
-KIND_NAMES = ("strip", "line", "nearest", "joseph")
+KINDS = (O.STRIP, O.LINE, O.NEAREST, O.JOSEPH, O.STRIP_FAST)
+KIND_NAMES = ("strip", "line", "nearest", "joseph", "strip_fast")
 DEFAULT = "c:build/libcellsplit_scalar.so"
 
 
@@ -225,7 +225,8 @@ class OracleBackend(Backend):
         return ent
 
     def _new(self, n0, n1, mask, frames, rows, nangle, kind, G, W, grid, ndet=0):
-        if not (n0 >= 1 and n1 >= 1 and kind in (0, 1, 2, 3) and G >= 8 and 8 <= W <= 30 and G + W <= 56):
+        if not (n0 >= 1 and n1 >= 1 and kind in (0, 1, 2, 3, 4) and G >= 8 and 8 <= W <= 30 and G + W <= 56
+                and not (kind == 4 and W > 24)):
             raise CSError(CS_ERR_ARG, "plan")
         p = Plan(n0, n1, mask, kind, G, W, len(rows), nangle, grid)
         p.frames, p.rows, p.ndet = frames, rows, ndet
