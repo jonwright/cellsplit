@@ -57,3 +57,10 @@ powder: build/libcellsplit_powder.so
 build/libcellsplit_powder.so: src/powder/powder1d.c include/cellsplit/powder1d.h
 	mkdir -p build
 	$(CC) $(CFLAGS) -fopenmp -shared -o $@ $< -lm
+
+# powder_dot: powder matrix x uint16 frame, scalar run16 and packed AVX-512 (not in VARIANTS)
+.PHONY: powder_dot
+powder_dot: build/libcellsplit_powder_dot.so
+build/libcellsplit_powder_dot.so: src/powder_dot/powder_dot.c
+	mkdir -p build
+	$(CC) -O3 -march=native -fopenmp -std=gnu99 -fPIC -Wall -Wextra -shared -o $@ $< -lm

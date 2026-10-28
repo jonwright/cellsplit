@@ -339,3 +339,22 @@ reads are over y, which the reordering leaves alone). Even tiled, stored
 joseph forward is 1.24 s vs 0.66 s on the fly (1 thread) and 0.064 s vs
 0.018 s (48 threads). The DRAM-fill counter (~1.2 B per nonzero) misses
 prefetched traffic, so DRAM bytes are not measured.
+
+## Packed powder matrix vs csc-run-int16 (bench/powder_packed.py)
+
+4M detector (Eiger2_CdTe_4M, 0.15 m), W = 15, uint16 frame, kernel only, best
+of 5; private int64 histograms per thread summed in thread order; all paths
+exact against numpy int64 M @ frame. Packed: tiles of 16 pixels (int32 base,
+uint8 offset per pixel, nw zero-padded u16 weights per pixel stored 16-wide),
+AVX-512 multiply, scalar add into the histogram.
+
+| bins | threads | csc-run-int16 ms | packed ms | bytes/pixel run16 / packed |
+|---|---|---|---|---|
+| 200 | 1 | 6.72 | 8.18 | 10.3 / 5.4 |
+| 200 | 48 | 0.284 | 0.361 | |
+| 2000 | 1 | 11.1 | 9.33 | 13.4 / 7.7 |
+| 2000 | 48 | 0.489 | 0.459 | |
+
+Not kept: packing halves the bytes but is slower at 200 bins and only ties at
+2000; the per-pixel scatter-add into the histogram remains and padding adds
+work. Consistent with earlier experience that packing costs what it saves.
