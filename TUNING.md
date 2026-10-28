@@ -492,3 +492,28 @@ G 26-28 or nb > 8). Forward kernel ms, W = 14: N = 1024 8.6, N = 2048 63.4
 (atomic version 38.4; strip 58.4; joseph 10.2). Kept for the rule; the
 binary search per line and half-empty last chunk are the suspected cost
 (not profiled); next: a per-tile start table.
+
+## Over/under-sampling: ASTRA CUDA supersampling vs our strip (bench/bench_supersampling.py)
+
+N = 1024, L40S, reference = our exact strip on the CPU (the area of
+piecewise-constant voxels in each bin, i.e. the pixelised model itself).
+ASTRA 2.2 2D CUDA has one kernel (linear interpolation); forward
+DetectorSuperSampling S works; BP_CUDA ignores VoxelSuperSampling for 2D
+parallel ("unused configuration options").
+
+Sharp grain-like phantom (40 discs/squares + one-voxel lines), forward /
+back relative L2 (ms in brackets):
+
+| bin width | ASTRA S=1 | ASTRA best S (fwd) | ours strip | ours strip_fast |
+|---|---|---|---|---|
+| 0.5 | 2.3e-3 (4.3) / 8.5e-5 | 2.3e-3 (S=1) | 8.8e-6 (17.1) / 3.7e-8 (7.1) | 7.4e-6 (17.0) / 2.8e-7 (3.7) |
+| 1 | 8.2e-4 (2.5) / 1.8e-5 | 8.2e-4 (S=1) | 3.3e-6 (8.9) / 5.0e-8 (5.3) | 4.5e-6 (9.6) / 2.5e-7 (2.9) |
+| 2 | 4.7e-3 (2.0) / 2.9e-4 | 5.0e-4 (S=2, 2.9) | 1.6e-6 (5.6) / 6.7e-8 (4.3) | 2.2e-6 (7.0) / 2.0e-7 (2.1) |
+| 4 | 1.2e-2 (5.4) / 9.9e-4 | 3.3e-4 (S=4, 3.1) | 8.2e-7 (4.2) / 9.0e-8 (4.1) | 1.3e-6 (7.1) / 1.5e-7 (2.0) |
+| 8 | 2.4e-2 (1.4) / 2.8e-3 | 2.3e-4 (S=8, 4.3) | 4.2e-7 (3.8) / 1.2e-7 (3.8) | 8.2e-7 (8.3) / 1.4e-7 (2.0) |
+
+Errors near grain edges track these. ASTRA's error is its interpolation
+model against the pixelised model; ours is fixed-point agreement with it.
+Smooth phantom: ASTRA 1e-5 .. 1e-3. Weak spots of ours: forward with fine
+bins (17 ms at w = 0.5 vs ASTRA 4.3) and strip_fast forward at coarse bins.
+One phantom seed; best of 3; shared machine.
