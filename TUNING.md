@@ -242,3 +242,34 @@ OMP_PROC_BIND=spread (96 threads is 3-8% faster); CUDA = L40S kernel:
 
 ROI (64 x 64 mask in N = 2048), 96 threads: forward 0.015-0.042 s, back
 0.005-0.051 s; back is dominated by the O(N^2) copy and range check of y.
+
+## Round 8: AVX2 port (src/avx2) and other CPUs (Slurm, timings only)
+
+Same design as round 7 with 8 lanes; vector-mask selects; permutex2var
+replaced by two vpermd + blend (16-entry windows); gathers beyond. Gates
+pass locally, on hpc6-02 (AMD EPYC 75F3, Zen 3, AVX2) for avx2 and
+scalar_inc, and on hpc5-0102 (Xeon Gold 6248, Cascade Lake) for avx512,
+avx2 and scalar_inc; the libraries load without a rebuild.
+
+Seconds, N = 1024 grid, best of 3, G = W = 24; "32t" = 32 threads (srun -c 32):
+
+| node | kind dir | avx512 1t / 32t | avx2 1t / 32t | scalar_inc 1t | ASTRA 1t |
+|---|---|---|---|---|---|
+| hpc6 | strip fwd | - | 4.71 / 0.166 | 7.83 | 11.2 |
+| hpc6 | strip back | - | 2.67 / 0.093 | 8.18 | 10.9 |
+| hpc6 | line fwd | - | 2.37 / 0.087 | 4.39 | 4.53 |
+| hpc6 | line back | - | 1.79 / 0.062 | 4.27 | 4.30 |
+| hpc6 | joseph fwd | - | 1.09 / 0.041 | 11.0 | - |
+| hpc6 | joseph back | - | 0.883 / 0.032 | 10.4 | - |
+| hpc5 | strip fwd | 5.40 / 0.204 | 9.05 / 0.319 | 13.3 | 17.0 |
+| hpc5 | strip back | 3.18 / 0.104 | 5.16 / 0.165 | 17.5 | 16.7 |
+| hpc5 | line fwd | 2.17 / 0.079 | 4.73 / 0.161 | 8.75 | 7.46 |
+| hpc5 | line back | 1.80 / 0.059 | 2.95 / 0.095 | 7.15 | 7.68 |
+| hpc5 | joseph fwd | 0.982 / 0.039 | 2.05 / 0.073 | 38.2 | - |
+| hpc5 | joseph back | 0.832 / 0.029 | 1.38 / 0.047 | 37.6 | - |
+
+perf on Zen 4 (one thread, N = 512): avx2 executes ~2.2x the instructions
+of avx512 at IPC 2.8-3.8, so only 1.1-1.5x the cycles (Zen 4 double-pumps
+512-bit ops). On Cascade Lake avx512 is 1.5-2.2x faster than avx2 in wall
+time. avx2 instructions / voxel-angle: strip 50.9 / 32.7, line 24.4 / 19.0,
+nearest 11.1 / 3.4, joseph 9.7 / 10.8 (fwd / back).

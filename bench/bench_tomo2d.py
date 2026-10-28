@@ -15,6 +15,7 @@ Backend: CELLSPLIT_BACKEND (default c:build/libcellsplit_scalar.so). Voxel-angle
 """
 import argparse
 import json
+import socket
 import math
 import os
 import subprocess
@@ -114,7 +115,7 @@ def main():
         sys.exit("benchmark needs the C backend")
     gh, rs = git_hash(), np.random.RandomState(0)
     rec = lambda **k: dict(dict(variant=a.variant, git=gh, flags=a.flags, backend=be.name,
-                                gates=a.gates, ncpu=os.cpu_count(), date=time.strftime("%Y-%m-%d %H:%M:%S")), **k)
+                                gates=a.gates, ncpu=os.cpu_count(), host=socket.gethostname(), date=time.strftime("%Y-%m-%d %H:%M:%S")), **k)
     lines = []
     for N in a.sizes:
         for prob in a.problems:

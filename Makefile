@@ -1,6 +1,6 @@
 CC ?= gcc
 CFLAGS = -O2 -std=c99 -fPIC -Wall -Wextra -Iinclude
-VARIANTS = scalar scalar_inc scalar_bf simd avx512
+VARIANTS = scalar scalar_inc scalar_bf simd avx512 avx2
 
 .PHONY: all check clean cuda $(VARIANTS)
 all: $(VARIANTS)
@@ -9,6 +9,7 @@ scalar_inc: build/libcellsplit_scalar_inc.so
 scalar_bf: build/libcellsplit_scalar_bf.so
 simd: build/libcellsplit_simd.so
 avx512: build/libcellsplit_avx512.so
+avx2: build/libcellsplit_avx2.so
 
 # scalar_bf is written for -O3 auto-vectorisation (see TUNING.md)
 build/libcellsplit_scalar_bf.so: CFLAGS := $(subst -O2,-O3,$(CFLAGS))
@@ -16,6 +17,10 @@ build/libcellsplit_scalar_bf.so: CFLAGS := $(subst -O2,-O3,$(CFLAGS))
 # avx512: intrinsics, OpenMP; includes src/scalar_inc/tomo2d.c as the plan code and the fallback
 build/libcellsplit_avx512.so: CFLAGS := $(subst -O2,-O3,$(CFLAGS)) -mavx512f -mavx512bw -mavx512vl -mavx512dq -fopenmp
 build/libcellsplit_avx512.so: src/scalar_inc/tomo2d.c
+
+# avx2: the same design with 8 lanes, no AVX-512
+build/libcellsplit_avx2.so: CFLAGS := $(subst -O2,-O3,$(CFLAGS)) -mavx2 -mfma -fopenmp
+build/libcellsplit_avx2.so: src/scalar_inc/tomo2d.c
 
 # simd: per-ISA kernels from src/simd/kern.h, target pragmas, -O3 for the scalar parts
 build/libcellsplit_simd.so: CFLAGS := $(subst -O2,-O3,$(CFLAGS))
