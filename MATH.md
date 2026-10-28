@@ -387,6 +387,41 @@ Charge sharing inside a pixel is a convolution kernel at the Bc/Bt level (the
 projected charge cloud). Arbitrary maps of sensitivity within a pixel are
 deferred.
 
+### 7b. Weights as a per-angle piecewise polynomial of the in-bin offset
+
+For one angle and regular bins (bin width 1 after scaling), a voxel's
+footprint is the trapezoid of 3a (R, r, cumulative fraction Phi). Its first
+touched bin and the offset within it are
+
+    k0 = floor(t - R),   f = (t - R) - k0  in [0, 1)
+
+which is what the nearest kernel already computes. The weight to bin k0 + j is
+
+    w_j(f) = Phi(j + 1 - R - f) - Phi(j - R - f),   j = 0 .. nb - 1,  nb <= ceil(2R) + 1
+
+Phi is piecewise quadratic with knots at -R, -r, r, R. As f runs over [0, 1),
+the arguments cross a knot only at f in {frac(-2R), frac(-R-r), frac(-R+r)}
+(the same set for every j). So per angle there are at most 3 breakpoints in
+(0, 1), at most 4 pieces, and on each piece every w_j is an exact quadratic
+in f. Writing Phi at the nb + 1 edges in this form (rather than the w_j)
+keeps the telescoping, so conservation is exact in fixed point.
+
+Per angle: <= 3 breakpoints and, per piece, (nb + 1) x 3 coefficients
+(<= 4 x 5 x 3 = 60 numbers). Per voxel: f (an add along a row), the piece
+(3 compares), nb + 1 Horner evaluations (2 multiply-adds each), differences.
+That is a texture-style lookup that is exact up to fixed-point rounding; the
+table fits in a few vector registers (CPU: permutes by piece index) or
+shared memory (GPU). The precision is set by the bits of f and of the
+coefficients (int32 lanes: about 2^-12 to 2^-14, the "fast" tier), measured
+against the exact oracle.
+
+Same form for bins of another width (w/p != 1: the breakpoints are the
+fractional parts of the knots in bin units) and for LINE (Phi' piecewise
+linear) and NEAREST (Phi a step: one piece). With a beam profile (stage
+Bc) Phi gains a knot per beam sample, so the table is either exact with
+more pieces or approximated on uniform cells in f (the interpolated K table
+of section 7).
+
 ## 8. Number representation
 
 Integers, following O'Rourke (1998): exact predicates (`Area2`, `Left`) make
