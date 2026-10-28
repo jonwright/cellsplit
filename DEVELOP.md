@@ -153,3 +153,31 @@ the weight cost negligible and suit tensor cores. Grain maps do not have
 this: their batch is the peaks of a grain, each with its own angle (a frames
 list). So instruction count per weight stays the lever for grain maps.
 GPU port of the fast family only if it wins on CPU.
+
+## Stored sparse matrices: kept for export and debugging, not for speed (2026-10-28)
+
+Measured (TUNING.md "Stored matrix vs on the fly", bench/spmv_vs_otf.png,
+bench/bench_gpu_spmv.py): for regular-grid tomography, applying a stored
+CSR/CSC matrix is slower than recomputing the weights, on CPU and GPU:
+- CPU, 48 threads: joseph and nearest on the fly 2-7x faster at every N;
+  stored wins only for strip at N <= 512 (at most 1.4x; 1.9x on one thread).
+- GPU (L40S, cuSPARSE at 83% of VRAM bandwidth): stored 2.4-11x slower than
+  our CUDA kernels; strip at N = 1024 already needs 37 GB of 46.
+- Size: strip at N = 2048 is 110 GB per direction (u16 weights).
+
+Why: a stored nonzero costs ~6 bytes (u16 weight + int32 index), i.e. 5-13
+bytes per voxel-angle, streamed from DRAM, and its reads of the input vector
+follow the matrix, not the memory layout (a ray's voxels are a volume row
+apart). On the fly needs 2-23 instructions per voxel-angle (perf, AVX-512),
+each over 16 lanes, reading x and y from L1 windows in tile order. 48 cores
+issue those instructions faster than DRAM can deliver the matrix bytes. The
+matrix is also highly redundant (per angle the weights depend only on a
+voxel's offset within a bin; it compresses 10-100x), which is the structure
+recomputation exploits.
+
+So: iterative methods (EM) recompute every iteration. The matrix export
+(cs_tomo2d_csr/csc/sizes) stays, for export and for debugging: it lets anyone
+trace the exact integers every kernel uses. Exceptions where storing may
+still pay, not measured: a matrix that fits in cache (small grain ROI), and
+static irregular geometry where weights are expensive (powder: the
+bslz4_to_sparse layouts of include/cellsplit/powder1d.h).
