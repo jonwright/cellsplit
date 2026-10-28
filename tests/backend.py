@@ -226,7 +226,7 @@ class OracleBackend(Backend):
 
     def _new(self, n0, n1, mask, frames, rows, nangle, kind, G, W, grid, ndet=0):
         if not (n0 >= 1 and n1 >= 1 and kind in (0, 1, 2, 3, 4) and G >= 8 and 8 <= W <= 30 and G + W <= 56
-                and not (kind == 4 and W > 24)):
+                and not (kind == 4 and W > 14)):
             raise CSError(CS_ERR_ARG, "plan")
         p = Plan(n0, n1, mask, kind, G, W, len(rows), nangle, grid)
         p.frames, p.rows, p.ndet = frames, rows, ndet

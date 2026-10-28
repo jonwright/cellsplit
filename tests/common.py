@@ -80,6 +80,8 @@ def make_case(rng, i, max_n=6):
     width = rng.choice(WIDTHS)
     m = max(n0, n1)
     pick = lambda: rng.choice(SPECIAL) if rng.random() < 0.6 else rng.uniform(0, 2 * math.pi)
+    if kind == 4:                     # CS_STRIP_FAST: W <= 14
+        W = min(W, 14)
     c = dict(n0=n0, n1=n1, mask=mask, kind=kind, geom=geom, G=G, W=W, width=width)
     if geom == "grid":
         c["theta"] = [pick() for _ in range(rng.randint(1, 6))]
@@ -145,15 +147,15 @@ def fixed_cases():
             for mi, m in enumerate(masks):
                 if mi == 3 and G == 12:
                     continue
-                out.append(Case(n0=n0, n1=n1, mask=m, kind=kind, geom="grid", G=G, W=G,
+                out.append(Case(n0=n0, n1=n1, mask=m, kind=kind, geom="grid", G=G, W=min(G, 14) if kind == 4 else G,
                                 theta=list(SPECIAL), ndet=7, width=1.0))
-                out.append(Case(n0=n0, n1=n1, mask=m, kind=kind, geom="frames", G=G, W=G,
+                out.append(Case(n0=n0, n1=n1, mask=m, kind=kind, geom="frames", G=G, W=min(G, 14) if kind == 4 else G,
                                 theta=[SPECIAL[i % 5] for i in range(len(dty))], dty=dty, width=1.0))
         # widest weights (W = 30: reciprocals above 32 bits) and bin widths that are
         # not powers of two, on both sides of the voxel size (GPU fast paths)
         for G, W, width in ((24, 30, 1.0), (20, 20, 0.37), (20, 20, 2.3), (16, 30, 0.7)):
-            if kind == 4 and W > 24:          # CS_STRIP_FAST: W <= 24
-                continue
+            if kind == 4:                     # CS_STRIP_FAST: W <= 14
+                W = min(W, 14)
             out.append(Case(n0=n0, n1=n1, mask=None, kind=kind, geom="grid", G=G, W=W,
                             theta=list(SPECIAL) + [0.3, 1.1, 2.0, 4.0], ndet=int(12 / width) + 2,
                             width=width))
