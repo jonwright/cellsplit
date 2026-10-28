@@ -472,3 +472,11 @@ memcheck clean; int32-accumulation runs equal to int64-only runs
   int32 atomicAdd, widened to int64 every wint lines. Integer sums: the
   result does not depend on order (bit-exact), but it uses atomics.
 - Not exercised by the gates: the JOSEPH path when RJ >= 2^(G+3).
+
+## Round 14: AVX2 int16 path (vpmaddwd + int32 add, widened every wint steps)
+
+Same selection rule and CELLSPLIT_NO_I16 switch as AVX-512; bit-identical
+(150 calls; gates quick and full, locally and on hpc6). hpc6 (Zen 3),
+N = 1024, W = 14, inputs in [-1000, 1000): NO_I16 time / int16 time =
+strip 1.08-1.13, joseph 1.21-1.30, strip_fast back 1.22-1.24 (1 and 32
+threads). strip_fast forward has no int16 path (as on AVX-512).
