@@ -197,3 +197,48 @@ cores but must also get its instruction count down (nearest takes 104
 instructions per voxel-angle to place one weight of 1). Storage at N = 2048:
 about 2 nonzeros x 8.6e9 voxel-angles x 8 bytes = 140 GB (fits RAM, not
 the GPU). Not measured: multi-threaded SpMV.
+
+## Round 7: AVX-512 radon / iradon after the CUDA loop design (src/avx512)
+
+Back: 8 x 64 voxel tiles, angle chunks of 64, lanes = 16 voxels of a row,
+first bin + remainder per lane, zero-padded y read through two loaded windows
++ permutex2var (gathers when the spread exceeds 32 entries), int64 even/odd
+accumulators, empty tiles skipped. Forward: one task per angle, lanes = 16
+bins, zero-padded masked (and for steep rays transposed) x, JOSEPH two voxels
+per bin, others a window of <= 8 per line; only lines inside the mask's
+bounding box. Falls back to scalar_inc (single thread) outside its limits,
+and for frames-plan forward. Gates pass quick and full; 0 mismatches against
+scalar_inc in ~15000 random calls.
+
+perf, one thread, N = 512 grid (compare the scalar_inc table above):
+
+| kind | dir | instructions / voxel-angle | cycles / voxel-angle | IPC |
+|---|---|---|---|---|
+| strip | fwd | 22.7 | 13.2 | 1.7 |
+| strip | back | 14.7 | 8.6 | 1.7 |
+| line | fwd | 10.5 | 6.0 | 1.8 |
+| line | back | 8.6 | 4.9 | 1.7 |
+| nearest | fwd | 4.9 | 2.4 | 2.1 |
+| nearest | back | 1.9 | 0.9 | 2.2 |
+| joseph | fwd | 4.0 | 2.4 | 1.7 |
+| joseph | back | 5.0 | 2.2 | 2.3 |
+
+Instructions per voxel-angle fell 7-55x (joseph 195 -> 4). IPC is now
+1.7-2.3 (512-bit ops, double-pumped on Zen 4).
+
+Seconds, grid, angles = det = N, width 1, G = W = 24; 48 threads with
+OMP_PROC_BIND=spread (96 threads is 3-8% faster); CUDA = L40S kernel:
+
+| N = 2048 | avx512 1t | avx512 48t | scalar_inc 1t | ASTRA CPU 1t | CUDA | CUDA faster by |
+|---|---|---|---|---|---|---|
+| strip fwd | 32.6 | 0.665 | 60.0 | 94.1 | 0.064 | 10.4x |
+| strip back | 19.8 | 0.413 | 63.5 | 93.2 | 0.043 | 9.6x |
+| line fwd | 14.6 | 0.307 | 31.8 | 37.6 | 0.034 | 9.0x |
+| line back | 11.3 | 0.240 | 32.3 | 33.3 | 0.027 | 8.9x |
+| nearest fwd | 5.90 | 0.130 | 43.3 | - | 0.020 | 6.5x |
+| nearest back | 2.03 | 0.052 | 40.4 | - | 0.0065 | 8.0x |
+| joseph fwd | 5.86 | 0.128 | 85.1 | - | 0.0135 | 9.5x |
+| joseph back | 4.89 | 0.105 | 83.8 | - | 0.0147 | 7.1x |
+
+ROI (64 x 64 mask in N = 2048), 96 threads: forward 0.015-0.042 s, back
+0.005-0.051 s; back is dominated by the O(N^2) copy and range check of y.
