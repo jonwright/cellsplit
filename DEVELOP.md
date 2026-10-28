@@ -189,3 +189,14 @@ trace the exact integers every kernel uses. Exceptions where storing may
 still pay, not measured: a matrix that fits in cache (small grain ROI), and
 static irregular geometry where weights are expensive (powder: the
 bslz4_to_sparse layouts of include/cellsplit/powder1d.h).
+
+## No atomics; one writer per output (decided 2026-10-28)
+
+Every output element is written by exactly one thread, in a fixed order, on
+CPU and GPU; no atomic operations. Reasons: an atomic stands in for a
+reduction whose structure is known (gather instead); portability (shared-
+memory atomics are emulated before sm_50); and the reference codes do the
+same: ASTRA 2.2's CUDA kernels contain no ATOM/RED instruction (cuobjdump of
+libastra.so.0, 1330 kernels; no atomic* in its cuda/ sources) and nabu's
+projectors (proj.cu, backproj.cu) use none (only histogram.cu does).
+Check: `cuobjdump -sass build/libcellsplit_cuda.so | grep -c -E "ATOMS?\.|RED\."` is 0.

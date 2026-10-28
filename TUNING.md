@@ -480,3 +480,15 @@ Same selection rule and CELLSPLIT_NO_I16 switch as AVX-512; bit-identical
 N = 1024, W = 14, inputs in [-1000, 1000): NO_I16 time / int16 time =
 strip 1.08-1.13, joseph 1.21-1.30, strip_fast back 1.22-1.24 (1 and 32
 threads). strip_fast forward has no int16 path (as on AVX-512).
+
+## Round 15: strip_fast GPU forward without atomics
+
+Two-phase gather: per line, 256 voxels at a time compute their weights once
+into shared memory (double-buffered), then each bin thread sums the voxels
+with k0 in [k - nb + 1, k] (found by binary search) in order; one writer
+per bin. No ATOM/RED in the library. Gates, racecheck, synccheck clean; 0
+mismatches vs CPU in 240 random cases (60 declined: CS_ERR_UNSUPPORTED,
+G 26-28 or nb > 8). Forward kernel ms, W = 14: N = 1024 8.6, N = 2048 63.4
+(atomic version 38.4; strip 58.4; joseph 10.2). Kept for the rule; the
+binary search per line and half-empty last chunk are the suspected cost
+(not profiled); next: a per-tile start table.

@@ -609,18 +609,23 @@ __global__ void fwd_fast_kernel(Pd p, const int32_t *x, const int32_t *xT, int64
 }
 
 /* Voxel-major forward (wint > 0, ndet >= 32). One block = one angle and FBS consecutive bins (one per thread).
- * Per line, the voxels whose first bin k0 lies in the tile (or up to NB - 1 before it) are shared out over the
- * threads; each evaluates its NB weights once (as the back kernel does) and adds w x to the shared int32 bin sums
- * (atomicAdd: integer, so order-free and bit-identical to fwd_fast). The bin sums are widened into the int64
- * register every wint lines. Needs (FBS + NB + 2) DW < 2^32: positions in the tile window are uint32. */
+ * Per line the voxels in the tile window are taken FBS at a time (consecutive along the line). Phase 1: thread j
+ * evaluates the NB weights of voxel j once (as the back kernel does) and stores w x and its first bin k0 in shared
+ * memory (k0 is monotone in j). Phase 2: thread k finds, by binary search, the voxels with k0 in [k - NB + 1, k]
+ * and sums them in a fixed order into an int32 register; one writer per bin, no atomics. The int32 sums are widened
+ * into the int64 register every wint lines. Needs (FBS + NB + 2) DW < 2^32: positions in the tile window are uint32. */
+#ifndef VC
+#define VC 256
+#endif
 template <int NB, bool P2>
 __global__ void __launch_bounds__(FBS) fwd_fast_v_kernel(Pd p, const int32_t *x, const int32_t *xT, int64_t *y)
 {
     __shared__ int32_t ts[12 * NB];
-    __shared__ int32_t acc[FBS];
+    __shared__ int32_t pw0[2][NB][VC];
+    __shared__ int32_t kk0[2][VC];
+    int buf = 0;
     const int a = blockIdx.x, kt = blockIdx.y * FBS, tid = threadIdx.x;
     for (int i = tid; i < 12 * NB; i += FBS) ts[i] = p.tab[(size_t)12 * NB * a + i];
-    acc[tid] = 0;
     __syncthreads();
     const int32_t *tb = ts;
     const int32_t one = (int32_t)((int64_t)1 << p.W);
@@ -636,35 +641,46 @@ __global__ void __launch_bounds__(FBS) fwd_fast_v_kernel(Pd p, const int32_t *x,
     int64_t c0 = -fdiv(T0 - lo, A2), c1 = fdiv(hi - T0, A2);
     int32_t rel0 = (int32_t)(T0 + A2 * c0 - lo), rel1 = (int32_t)(hi - (T0 + A2 * c1));
     int cnt = 0;
+    int32_t acc = 0;
+    const int k = tid;
     for (int l = 0; l < nl; l++) {
         int cl0 = (int)(c0 < 0 ? 0 : c0), cl1 = (int)(c1 > nc - 1 ? nc - 1 : c1);
         if (cl0 <= cl1) {
             const int32_t *xl = (rows ? x + (size_t)l * p.xs0 : xT + (size_t)l * p.xs1) + FP;
             uint32_t zs = (uint32_t)rel0 + (uint32_t)(cl0 - (int)c0) * (uint32_t)A2 + (uint32_t)p.DW;   /* t - lo + DW of voxel cl0, mod 2^32 */
-            for (int c = cl0 + tid; c <= cl1; c += FBS) {
-                int q; uint32_t rem;
-                split<P2>(p, zs + (uint32_t)(c - cl0) * (uint32_t)A2, q, rem);
-                int k0 = q - NB;
-                if (k0 < -(NB - 1) || k0 >= FBS) continue;
-                int32_t xv = __ldg(xl + (mir ? nc - 1 - c : c));
-                int pv; int32_t xn, prev = 0;
-                fpiece(tb, ffrac(p, rem), pv, xn);
-                #pragma unroll
-                for (int e = 1; e <= NB; e++) {
-                    int32_t cur = e == NB ? one : min(max(fedge(tb + 12 * e, pv, xn), prev), one);
-                    int bin = k0 + e - 1;
-                    if ((unsigned)bin < (unsigned)FBS) atomicAdd(&acc[bin], (cur - prev) * xv);
-                    prev = cur;
+            for (int cb = cl0; cb <= cl1; cb += VC) {
+                int32_t (*pw)[VC] = pw0[buf]; int32_t *kk = kk0[buf]; buf ^= 1;
+                for (int v = tid; v < VC; v += FBS) {
+                    int c = cb + v;
+                    int k0 = 0x7fffffff;
+                    if (c <= cl1) {
+                        int q; uint32_t rem;
+                        split<P2>(p, zs + (uint32_t)(c - cl0) * (uint32_t)A2, q, rem);
+                        k0 = q - NB;
+                        int32_t xv = __ldg(xl + (mir ? nc - 1 - c : c));
+                        int pv; int32_t xn, prev = 0;
+                        fpiece(tb, ffrac(p, rem), pv, xn);
+                        #pragma unroll
+                        for (int e = 1; e <= NB; e++) {
+                            int32_t cur = e == NB ? one : min(max(fedge(tb + 12 * e, pv, xn), prev), one);
+                            pw[e - 1][v] = (cur - prev) * xv;
+                            prev = cur;
+                        }
+                    }
+                    kk[v] = k0;
                 }
+                __syncthreads();
+                int jl = 0, jh = VC;   /* first j with kk[j] >= k - NB + 1 */
+                while (jl < jh) { int m = (jl + jh) >> 1; if (kk[m] >= k - (NB - 1)) jh = m; else jl = m + 1; }
+                for (int j = jl; j < VC && kk[j] <= k; j++) acc += pw[k - kk[j]][j];
             }
         }
         rel0 += d; rel1 -= d;
         if (rel0 < 0) { rel0 += A2; c0++; } else if (rel0 >= A2) { rel0 -= A2; c0--; }
         if (rel1 < 0) { rel1 += A2; c1--; } else if (rel1 >= A2) { rel1 -= A2; c1++; }
-        if (++cnt == p.wint) { __syncthreads(); sum += acc[tid]; acc[tid] = 0; __syncthreads(); cnt = 0; }
+        if (++cnt == p.wint) { sum += acc; acc = 0; cnt = 0; }
     }
-    __syncthreads();
-    sum += acc[tid];
+    sum += acc;
     if (kt + tid < p.ndet) y[(size_t)a * p.ndet + kt + tid] = sum;
 }
 
