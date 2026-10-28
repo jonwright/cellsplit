@@ -30,7 +30,13 @@ struct Pd {                      /* kernel parameters */
     int xs0, xs1;                /* fwd: padded row length of xm (n1 + 2 FP) and of xT (n0 + 2 FP) */
     int ystride;                 /* fast back: padded y row length */
     const int32_t *tab;          /* CS_STRIP_FAST: per-angle tables, 12 NB int32 each (cs_cuda_fast_tables) */
+    int jsm;                     /* JOSEPH: RJ << (31 - K) < 2^32 for every angle (hat weights by one umulhi, Fc.RJs) */
+    int wint;                    /* steps (lines forward, angles back) summed in int32 before widening; 0 = int64 only */
 };
+
+/* I32: products are summed in int32 over wint steps, then added to the int64 sum (host: wint_calc, no overflow) */
+template <bool I32> struct Acc { typedef int64_t T; };
+template <> struct Acc<true> { typedef int32_t T; };
 
 extern "C" int cs_cuda_fast_tables(const int64_t *plan, int NBT, int32_t *out);
 
@@ -40,7 +46,7 @@ extern "C" { double cs_cuda_last_kernel_ms = 0, cs_cuda_last_prep_ms = 0; }
 struct Fc {
     int64_t Cq, Sq, E0;
     int32_t R, r;
-    uint32_t mn, RMNl, RMNh, RMXl, RMXh, HMX, mx2, RJl, RJh;  /* JOSEPH: mx2 = 2 mx, RJ = (RJh:RJl) < 2^(W+3) */
+    uint32_t RJs, mn, RMNl, RMNh, RMXl, RMXh, HMX, mx2, RJl, RJh;  /* JOSEPH: mx2 = 2 mx, RJ = (RJh:RJl) < 2^(W+3) */
 };
 
 /* JOSEPH: the hat half-width mx takes the place of R (bin range and walk limits) */
@@ -53,6 +59,7 @@ __device__ __forceinline__ Fc getf(const Pd &p, int a)
     f.Cq = s[F_CQ]; f.Sq = s[F_SQ]; f.R = (int32_t)(KIND == CS_JOSEPH ? s[F_MX] : s[F_R]); f.r = (int32_t)s[F_r]; f.E0 = s[F_E0];
     f.mn = (uint32_t)s[F_MN]; f.HMX = (uint32_t)s[F_HMX];
     f.RMNl = (uint32_t)rmn; f.RMNh = (uint32_t)(rmn >> 32);
+    f.RJs = (uint32_t)(s[F_RJ] << (31 - p.K));
     f.mx2 = (uint32_t)(2 * s[F_MX]); f.RJl = (uint32_t)s[F_RJ]; f.RJh = (uint32_t)(s[F_RJ] >> 32);
     f.RMXl = (uint32_t)rmx; f.RMXh = (uint32_t)(rmx >> 32);
     return f;
@@ -149,11 +156,13 @@ __global__ void prep_kernel(int n0, int n1, int xs0, int xs1, const int32_t *x, 
  * a superset of the non-zero weights) are stepped from line to line: T0 moves by a constant d,
  * |d| <= A2, so rel0 = t(c0) - lo and rel1 = hi - t(c1), both kept in [0, A2), need one add and one
  * compare each, in int32. One integer division per thread to start. Columns read the transposed x. */
-template <int KIND, bool SM>
+template <int KIND, bool SM, bool I32>
 __device__ __forceinline__ void fwd_body(const Pd &p, int a, int k, const int32_t *x, const int32_t *xT, int64_t *y)
 {
     Fc f = getf<KIND>(p, a);
     int64_t e0 = f.E0 + (int64_t)k * p.DW, lo = e0 - f.R, hi = e0 + p.DW + f.R, sum = 0;
+    typename Acc<I32>::T acc = 0;
+    int cnt = 0;
     bool rows = llabs(f.Cq) >= llabs(f.Sq);
     int64_t A = rows ? llabs(f.Cq) : llabs(f.Sq), T0;
     int32_t A2 = (int32_t)(2 * A), d;
@@ -171,24 +180,28 @@ __device__ __forceinline__ void fwd_body(const Pd &p, int a, int k, const int32_
             const int32_t *xl = (rows ? x + (size_t)l * p.xs0 : xT + (size_t)l * p.xs1) + FP;
             for (int c = cl0; c <= cl1; c++, u0 -= A2) {
                 int32_t xv = __ldg(xl + (mir ? nc - 1 - c : c));
-                sum += (int64_t)(int32_t)wgt<KIND, SM>(p, f, u0) * (int64_t)xv;
+                if (I32) acc += (typename Acc<I32>::T)(int32_t)wgt<KIND, SM>(p, f, u0) * (typename Acc<I32>::T)xv;
+                else sum += (int64_t)(int32_t)wgt<KIND, SM>(p, f, u0) * (int64_t)xv;
             }
         }
+        if (I32 && ++cnt == p.wint) { sum += acc; acc = 0; cnt = 0; }
         rel0 += d; rel1 -= d;
         if (rel0 < 0) { rel0 += A2; c0++; } else if (rel0 >= A2) { rel0 -= A2; c0--; }
         if (rel1 < 0) { rel1 += A2; c1--; } else if (rel1 >= A2) { rel1 -= A2; c1++; }
     }
-    y[(size_t)a * p.ndet + k] = sum;
+    y[(size_t)a * p.ndet + k] = sum + acc;
 }
 
 /* STRIP, LINE, NEAREST forward with a constant number of voxels per line: the window is the nv lattice points
  * from the first t >= lo (voxels beyond hi have weight 0, x is zero padded, c0 clamped to [-nv, nc]);
  * only c0 is stepped. Needs nv <= FP, else fwd_body. */
-template <int KIND, bool SM>
+template <int KIND, bool SM, bool I32>
 __device__ __forceinline__ void fwd_win(const Pd &p, const Fc &f, int a, int k, int nv, const int32_t *x, const int32_t *xT, int64_t *y)
 {
     int32_t Rw = KIND == CS_NEAREST ? 0 : f.R;
     int64_t e0 = f.E0 + (int64_t)k * p.DW, lo = e0 - Rw, sum = 0;
+    typename Acc<I32>::T acc = 0;
+    int cnt = 0;
     bool rows = llabs(f.Cq) >= llabs(f.Sq);
     int64_t A = rows ? llabs(f.Cq) : llabs(f.Sq), T0;
     int32_t A2 = (int32_t)(2 * A), d;
@@ -205,11 +218,13 @@ __device__ __forceinline__ void fwd_win(const Pd &p, const Fc &f, int a, int k, 
         int cs = cu < -nv ? -nv : (cu > nc ? nc : (int)cu);
         int32_t u0 = Rw - rel0;
         for (int j = 0; j < nv; j++, u0 -= A2)
-            sum += (int64_t)(int32_t)wgt<KIND, SM>(p, f, u0) * (int64_t)__ldg(xl + sg * (cs + j));
+            if (I32) acc += (typename Acc<I32>::T)(int32_t)wgt<KIND, SM>(p, f, u0) * (typename Acc<I32>::T)__ldg(xl + sg * (cs + j));
+            else sum += (int64_t)(int32_t)wgt<KIND, SM>(p, f, u0) * (int64_t)__ldg(xl + sg * (cs + j));
+        if (I32 && ++cnt == p.wint) { sum += acc; acc = 0; cnt = 0; }
         rel0 += d;
         if (rel0 < 0) { rel0 += A2; cu++; } else if (rel0 >= A2) { rel0 -= A2; cu--; }
     }
-    y[(size_t)a * p.ndet + k] = sum;
+    y[(size_t)a * p.ndet + k] = sum + acc;
 }
 
 /* JOSEPH forward. The hat half-width mx = 2 max(|Cq|, |Sq|) is the voxel step A2 along a line, so a bin
@@ -217,32 +232,39 @@ __device__ __forceinline__ void fwd_win(const Pd &p, const Fc &f, int a, int k, 
  * V -> V - 2 A2 per voxel and V += -2 d per line. With rem = V - 2 A2 c in [0, 2 A2) the doubled offsets
  * are rem and rem - 2 A2: weights (2 A2 - rem) RJ >> (K+1) and rem RJ >> (K+1), exactly the oracle's
  * hat. rem is stepped from line to line (|step| <= 2 A2). x is zero padded, c clamped to [-2, nc]. */
-template <bool SM>
+template <bool SM, bool I32, bool MIR>
 __device__ __forceinline__ void fwd_joseph(const Pd &p, int a, int k, const int32_t *x, const int32_t *xT, int64_t *y)
 {
     Fc f = getf<CS_JOSEPH>(p, a);
     int64_t e0 = f.E0 + (int64_t)k * p.DW, sum = 0, T0, V0;
+    typename Acc<I32>::T acc = 0;
+    int cnt = 0;
     bool rows = llabs(f.Cq) >= llabs(f.Sq);
     int64_t A = rows ? llabs(f.Cq) : llabs(f.Sq);
     int32_t A2 = (int32_t)(2 * A), d, S2 = 2 * A2;
     int nl = rows ? p.n0 : p.n1, nc = rows ? p.n1 : p.n0, xs = rows ? p.xs0 : p.xs1;
-    bool mir = rows ? (f.Cq < 0) : (f.Sq > 0);
     if (rows) { T0 = (int64_t)(p.n0 - 1) * f.Sq - (int64_t)(p.n1 - 1) * A; d = (int32_t)(-2 * f.Sq); }
     else      { T0 = -(int64_t)(p.n1 - 1) * f.Cq - (int64_t)(p.n0 - 1) * A; d = (int32_t)(2 * f.Cq); }
     V0 = 2 * e0 + p.DW - 2 * T0;
     int64_t cq = fdiv(V0, S2);
     int32_t rem = (int32_t)(V0 - S2 * cq), c = (int32_t)cq, step = -2 * d;
-    const int32_t *xl = (rows ? x : xT) + FP + (mir ? nc - 1 : 0);
-    int sg = mir ? -1 : 1;
+    /* the pair (c, c + 1) sits at x[idx(c)], x[idx(c + 1)], idx(c) = nc - 1 - c if MIR: adjacent, lower index nc - 2 - c, weights swapped */
+    const int32_t *xl = (rows ? x : xT) + FP + (MIR ? nc - 2 : 0);
     for (int l = 0; l < nl; l++, xl += xs) {
         int cc = c < -2 ? -2 : (c > nc ? nc : c);
-        uint32_t w0 = mulA<SM>((uint32_t)(S2 - rem), f.RJl, f.RJh) >> (p.K + 1);
-        uint32_t w1 = mulA<SM>((uint32_t)rem, f.RJl, f.RJh) >> (p.K + 1);
-        sum += (int64_t)(int32_t)w0 * (int64_t)__ldg(xl + sg * cc) + (int64_t)(int32_t)w1 * (int64_t)__ldg(xl + sg * (cc + 1));
+        const int32_t *xp = xl + (MIR ? -cc : cc);
+        uint32_t w0, w1;
+        if (SM) { w0 = __umulhi((uint32_t)(S2 - rem), f.RJs); w1 = __umulhi((uint32_t)rem, f.RJs); }   /* p.jsm */
+        else { w0 = mulA<false>((uint32_t)(S2 - rem), f.RJl, f.RJh) >> (p.K + 1); w1 = mulA<false>((uint32_t)rem, f.RJl, f.RJh) >> (p.K + 1); }
+        int32_t xa = __ldg(xp), xb = __ldg(xp + 1);
+        if (MIR) { int32_t t = xa; xa = xb; xb = t; }
+        if (I32) acc += (int32_t)w0 * xa + (int32_t)w1 * xb;
+        else sum += (int64_t)(int32_t)w0 * (int64_t)xa + (int64_t)(int32_t)w1 * (int64_t)xb;
+        if (I32 && ++cnt == p.wint) { sum += acc; acc = 0; cnt = 0; }
         rem += step;
         if (rem < 0) { rem += S2; c--; } else if (rem >= S2) { rem -= S2; c++; }
     }
-    y[(size_t)a * p.ndet + k] = sum;
+    y[(size_t)a * p.ndet + k] = sum + acc;
 }
 
 /* ndet >= 32: block = FBS bins of one angle (blockIdx.x = angle, blockIdx.y = bin block);
@@ -260,15 +282,24 @@ __global__ void fwd_kernel(Pd p, const int32_t *x, const int32_t *xT, int64_t *y
     if (k >= p.ndet) return;
     const int64_t *s = p.fr + (size_t)FSLOT * a;
     if (KIND == CS_JOSEPH) {
-        if (s[F_RJ] >> 32 == 0) fwd_joseph<true>(p, a, k, x, xT, y); else fwd_joseph<false>(p, a, k, x, xT, y);
+        bool rows = llabs(s[F_CQ]) >= llabs(s[F_SQ]), mir = rows ? s[F_CQ] < 0 : s[F_SQ] > 0;
+#define FJ(S_, I_) if (mir) fwd_joseph<S_, I_, true>(p, a, k, x, xT, y); else fwd_joseph<S_, I_, false>(p, a, k, x, xT, y);
+        if (p.wint) { if (p.jsm) { FJ(true, true) } else { FJ(false, true) } }
+        else if (p.jsm) { FJ(true, false) } else { FJ(false, false) }
     } else {
         Fc f = getf<KIND>(p, a);
         int64_t Rw = KIND == CS_NEAREST ? 0 : f.R, A = llabs(f.Cq) >= llabs(f.Sq) ? llabs(f.Cq) : llabs(f.Sq);
         int nv = (int)((2 * Rw + p.DW) / (2 * A)) + 1;
         bool sm = ((s[F_RMN] | s[F_RMX]) >> 32) == 0;
-        if (KIND != CS_STRIP && nv <= FP) { if (sm) fwd_win<KIND, true>(p, f, a, k, nv, x, xT, y); else fwd_win<KIND, false>(p, f, a, k, nv, x, xT, y); }
-        else if (sm) fwd_body<KIND, true>(p, a, k, x, xT, y);
-        else fwd_body<KIND, false>(p, a, k, x, xT, y);
+        if (p.wint) {
+            if (KIND != CS_STRIP && nv <= FP) { if (sm) fwd_win<KIND, true, true>(p, f, a, k, nv, x, xT, y); else fwd_win<KIND, false, true>(p, f, a, k, nv, x, xT, y); }
+            else if (sm) fwd_body<KIND, true, true>(p, a, k, x, xT, y);
+            else fwd_body<KIND, false, true>(p, a, k, x, xT, y);
+        } else {
+            if (KIND != CS_STRIP && nv <= FP) { if (sm) fwd_win<KIND, true, false>(p, f, a, k, nv, x, xT, y); else fwd_win<KIND, false, false>(p, f, a, k, nv, x, xT, y); }
+            else if (sm) fwd_body<KIND, true, false>(p, a, k, x, xT, y);
+            else fwd_body<KIND, false, false>(p, a, k, x, xT, y);
+        }
     }
 }
 
@@ -366,9 +397,10 @@ __global__ void back_kernel_gen(Pd p, const int32_t *y, int64_t *x)
 #endif
 #define BC 128    /* angles per shared chunk */
 
+template <bool P2>   /* P2: U is a power of two */
 __device__ __forceinline__ void split(const Pd &p, uint32_t fr, int &q, uint32_t &rem)
 {
-    if (p.us >= 0) { q = (int)(fr >> p.us); rem = fr & p.mask32; return; }
+    if (P2) { q = (int)(fr >> p.us); rem = fr & p.mask32; return; }
     uint32_t qq = __umulhi(fr, p.recip32);
     uint32_t rr = fr - qq * p.U32;
     if (rr >= p.U32) { rr -= p.U32; qq++; }
@@ -376,23 +408,29 @@ __device__ __forceinline__ void split(const Pd &p, uint32_t fr, int &q, uint32_t
 }
 
 /* contribution of one voxel at first-bin index kb + q, remainder rem, NB consecutive bins */
-template <int KIND, int NB, bool SM>
-__device__ __forceinline__ int64_t back_vox(const Pd &p, const Fc &f, uint32_t fr, int kb, const int32_t *yrow)
+template <int KIND, int NB, bool SM, bool I32, bool P2>
+__device__ __forceinline__ typename Acc<I32>::T back_vox(const Pd &p, const Fc &f, uint32_t fr, int kb, const int32_t *yp, int roff)
 {
     int q; uint32_t rem;
-    split(p, fr, q, rem);
-    int k = kb + q;
-    k = k < -BP ? -BP : (k > p.ndet ? p.ndet : k);
-    const int32_t *ya = yrow + k;
-    int64_t sum = 0;
+    split<P2>(p, fr, q, rem);
+    int k = max(min(kb + q, p.ndet), -BP);
+    const int32_t *ya = yp + (roff + k);
+    typedef typename Acc<I32>::T T;
+    T sum = 0;
     if (KIND == CS_NEAREST) {
-        sum = (int64_t)__ldg(ya) << p.W;
+        sum = (T)__ldg(ya) << p.W;
     } else if (KIND == CS_JOSEPH) {
         int32_t d0 = (int32_t)(p.U32 - f.mx2) - (int32_t)rem, d1 = d0 + (int32_t)p.U32;   /* doubled offsets */
-        uint32_t a0 = (uint32_t)(d0 < 0 ? -d0 : d0), a1 = (uint32_t)d1;
-        int64_t w0 = a0 < f.mx2 ? (int64_t)(mulA<false>(f.mx2 - a0, f.RJl, f.RJh) >> (p.K + 1)) : 0;
-        int64_t w1 = a1 < f.mx2 ? (int64_t)(mulA<false>(f.mx2 - a1, f.RJl, f.RJh) >> (p.K + 1)) : 0;
-        sum = (int64_t)(int32_t)w0 * (int64_t)__ldg(ya) + (int64_t)(int32_t)w1 * (int64_t)__ldg(ya + 1);
+        int64_t w0, w1;
+        if (SM) {   /* (mx2 - a) RJ >> (K + 1) = umulhi(mx2 - a, RJ << (31 - K)); d1 >= 0 */
+            w0 = (int64_t)__umulhi((uint32_t)max((int32_t)f.mx2 - abs(d0), 0), f.RJs);
+            w1 = (int64_t)__umulhi((uint32_t)max((int32_t)f.mx2 - d1, 0), f.RJs);
+        } else {
+            uint32_t a0 = (uint32_t)(d0 < 0 ? -d0 : d0), a1 = (uint32_t)d1;
+            w0 = a0 < f.mx2 ? (int64_t)(mulA<false>(f.mx2 - a0, f.RJl, f.RJh) >> (p.K + 1)) : 0;
+            w1 = a1 < f.mx2 ? (int64_t)(mulA<false>(f.mx2 - a1, f.RJl, f.RJh) >> (p.K + 1)) : 0;
+        }
+        sum = (T)(int32_t)w0 * (T)__ldg(ya) + (T)(int32_t)w1 * (T)__ldg(ya + 1);
     } else if (KIND == CS_STRIP) {
         int32_t u = -f.R - (int32_t)rem;
         int64_t prev = phi<SM>(p, f, u);
@@ -400,14 +438,14 @@ __device__ __forceinline__ int64_t back_vox(const Pd &p, const Fc &f, uint32_t f
         for (int j = 0; j < NB; j++) {
             u += p.DW32;
             int64_t cur = phi<SM>(p, f, u);
-            sum += (int64_t)(int32_t)(cur - prev) * (int64_t)__ldg(ya + j);
+            sum += (T)(int32_t)(cur - prev) * (T)__ldg(ya + j);
             prev = cur;
         }
     } else {
         int32_t u = -f.R - (int32_t)rem;
         #pragma unroll
         for (int j = 0; j < NB; j++, u += p.DW32)
-            sum += (int64_t)(int32_t)wgt<KIND, SM>(p, f, u) * (int64_t)__ldg(ya + j);
+            sum += (T)(int32_t)wgt<KIND, SM>(p, f, u) * (T)__ldg(ya + j);
     }
     return sum;
 }
@@ -420,7 +458,7 @@ __global__ void pad_kernel(const int32_t *y, int32_t *yp, int ndet, int ystride,
     yp[a * ystride + BP + k] = y[i];
 }
 
-template <int KIND, int NB>
+template <int KIND, int NB, bool I32, bool P2>
 __global__ void __launch_bounds__(BQ * BR) back_kernel(Pd p, const int32_t *yp, int64_t *x)
 {
     __shared__ Fc fs[BC];
@@ -431,6 +469,8 @@ __global__ void __launch_bounds__(BQ * BR) back_kernel(Pd p, const int32_t *yp, 
     int cb = blockIdx.x * BQ, rb = blockIdx.y * BR;
     int dx = threadIdx.x, dy = threadIdx.y, tid = dy * BQ + dx;
     int64_t sum[4] = {0, 0, 0, 0};
+    typename Acc<I32>::T acc[4] = {0, 0, 0, 0};
+    int cnt = 0;
     for (int a0 = 0; a0 < p.nangle; a0 += BC) {
         int na = p.nangle - a0 < BC ? p.nangle - a0 : BC;
         __syncthreads();
@@ -449,23 +489,28 @@ __global__ void __launch_bounds__(BQ * BR) back_kernel(Pd p, const int32_t *yp, 
         __syncthreads();
         for (int j = 0; j < na; j++) {
             const Fc &f = fs[j];
-            const int32_t *yrow = yp + (size_t)(a0 + j) * p.ystride + BP;
+            const int roff = (a0 + j) * p.ystride + BP;
             int32_t pt = (int32_t)(2 * al) * (dx * (int32_t)f.Cq - dy * (int32_t)f.Sq);
-            if ((f.RMNh | f.RMXh) == 0) {
+            if (KIND == CS_JOSEPH ? p.jsm : (f.RMNh | f.RMXh) == 0) {
                 #pragma unroll
                 for (int qd = 0; qd < 4; qd++)
-                    sum[qd] += back_vox<KIND, NB, true>(p, f, fbs[j][qd] + pt, kbs[j][qd], yrow);
+                    acc[qd] += back_vox<KIND, NB, true, I32, P2>(p, f, fbs[j][qd] + pt, kbs[j][qd], yp, roff);
             } else {
                 #pragma unroll
                 for (int qd = 0; qd < 4; qd++)
-                    sum[qd] += back_vox<KIND, NB, false>(p, f, fbs[j][qd] + pt, kbs[j][qd], yrow);
+                    acc[qd] += back_vox<KIND, NB, false, I32, P2>(p, f, fbs[j][qd] + pt, kbs[j][qd], yp, roff);
+            }
+            if (I32 && ++cnt == p.wint) {
+                #pragma unroll
+                for (int qd = 0; qd < 4; qd++) { sum[qd] += acc[qd]; acc[qd] = 0; }
+                cnt = 0;
             }
         }
     }
     #pragma unroll
     for (int qd = 0; qd < 4; qd++) {
         int c = cb + dx + (qd & 1) * Gx, r = rb + dy + (qd >> 1) * Gy;
-        if (r < p.n0 && c < p.n1) { size_t v = (size_t)r * p.n1 + c; x[v] = p.mask[v] ? sum[qd] : 0; }
+        if (r < p.n0 && c < p.n1) { size_t v = (size_t)r * p.n1 + c; x[v] = p.mask[v] ? sum[qd] + acc[qd] : 0; }
     }
 }
 
@@ -504,11 +549,13 @@ __device__ __forceinline__ int32_t fweight(const Pd &p, const int32_t *tb, uint3
 
 /* forward: as fwd_body, the weight of the voxel at u0 = e0 - t to the bin [e0, e0 + DW): m = u0 + R = j DW - rem,
  * so (NB DW - m) = (NB - j) DW + rem, split by DW; weight 0 unless 0 <= j < NB */
-template <int NB>
+template <int NB, bool I32>
 __device__ __forceinline__ void fwd_fast(const Pd &p, const int32_t *tb, int a, int k, const int32_t *x, const int32_t *xT, int64_t *y)
 {
     Fc f = getf<CS_STRIP_FAST>(p, a);
     int64_t e0 = f.E0 + (int64_t)k * p.DW, lo = e0 + f.R - (int64_t)(NB - 1) * p.DW, hi = e0 + f.R + p.DW, sum = 0;
+    typename Acc<I32>::T acc = 0;
+    int cnt = 0;
     bool rows = llabs(f.Cq) >= llabs(f.Sq);
     int64_t A = rows ? llabs(f.Cq) : llabs(f.Sq), T0;
     int32_t elo = (int32_t)(e0 - lo), A2 = (int32_t)(2 * A), d;
@@ -527,15 +574,17 @@ __device__ __forceinline__ void fwd_fast(const Pd &p, const int32_t *tb, int a, 
                 int32_t m = u0 + f.R;
                 if (m <= -p.DW32 || m > (NB - 1) * p.DW32) continue;
                 int q; uint32_t rem;
-                split(p, (uint32_t)(NB * p.DW32 - m), q, rem);
-                sum += (int64_t)fweight<NB>(p, tb, rem, NB - q) * (int64_t)__ldg(xl + (mir ? nc - 1 - c : c));
+                if (p.us >= 0) split<true>(p, (uint32_t)(NB * p.DW32 - m), q, rem); else split<false>(p, (uint32_t)(NB * p.DW32 - m), q, rem);
+                if (I32) acc += fweight<NB>(p, tb, rem, NB - q) * __ldg(xl + (mir ? nc - 1 - c : c));
+                else sum += (int64_t)fweight<NB>(p, tb, rem, NB - q) * (int64_t)__ldg(xl + (mir ? nc - 1 - c : c));
             }
         }
+        if (I32 && ++cnt == p.wint) { sum += acc; acc = 0; cnt = 0; }
         rel0 += d; rel1 -= d;
         if (rel0 < 0) { rel0 += A2; c0++; } else if (rel0 >= A2) { rel0 -= A2; c0--; }
         if (rel1 < 0) { rel1 += A2; c1--; } else if (rel1 >= A2) { rel1 -= A2; c1++; }
     }
-    y[(size_t)a * p.ndet + k] = sum;
+    y[(size_t)a * p.ndet + k] = sum + acc;
 }
 
 template <int NB>
@@ -556,11 +605,71 @@ __global__ void fwd_fast_kernel(Pd p, const int32_t *x, const int32_t *xT, int64
         tb = p.tab + (size_t)12 * NB * a;
     }
     if (k >= p.ndet) return;
-    fwd_fast<NB>(p, tb, a, k, x, xT, y);
+    if (p.wint) fwd_fast<NB, true>(p, tb, a, k, x, xT, y); else fwd_fast<NB, false>(p, tb, a, k, x, xT, y);
+}
+
+/* Voxel-major forward (wint > 0, ndet >= 32). One block = one angle and FBS consecutive bins (one per thread).
+ * Per line, the voxels whose first bin k0 lies in the tile (or up to NB - 1 before it) are shared out over the
+ * threads; each evaluates its NB weights once (as the back kernel does) and adds w x to the shared int32 bin sums
+ * (atomicAdd: integer, so order-free and bit-identical to fwd_fast). The bin sums are widened into the int64
+ * register every wint lines. Needs (FBS + NB + 2) DW < 2^32: positions in the tile window are uint32. */
+template <int NB, bool P2>
+__global__ void __launch_bounds__(FBS) fwd_fast_v_kernel(Pd p, const int32_t *x, const int32_t *xT, int64_t *y)
+{
+    __shared__ int32_t ts[12 * NB];
+    __shared__ int32_t acc[FBS];
+    const int a = blockIdx.x, kt = blockIdx.y * FBS, tid = threadIdx.x;
+    for (int i = tid; i < 12 * NB; i += FBS) ts[i] = p.tab[(size_t)12 * NB * a + i];
+    acc[tid] = 0;
+    __syncthreads();
+    const int32_t *tb = ts;
+    const int32_t one = (int32_t)((int64_t)1 << p.W);
+    Fc f = getf<CS_STRIP_FAST>(p, a);
+    int64_t lo = f.E0 + f.R + (int64_t)(kt - (NB - 1)) * p.DW, hi = f.E0 + f.R + (int64_t)(kt + FBS) * p.DW, sum = 0;
+    bool rows = llabs(f.Cq) >= llabs(f.Sq);
+    int64_t A = rows ? llabs(f.Cq) : llabs(f.Sq), T0;
+    int32_t A2 = (int32_t)(2 * A), d;
+    int nl = rows ? p.n0 : p.n1, nc = rows ? p.n1 : p.n0;
+    bool mir = rows ? (f.Cq < 0) : (f.Sq > 0);
+    if (rows) { T0 = (int64_t)(p.n0 - 1) * f.Sq - (int64_t)(p.n1 - 1) * A; d = (int32_t)(-2 * f.Sq); }
+    else      { T0 = -(int64_t)(p.n1 - 1) * f.Cq - (int64_t)(p.n0 - 1) * A; d = (int32_t)(2 * f.Cq); }
+    int64_t c0 = -fdiv(T0 - lo, A2), c1 = fdiv(hi - T0, A2);
+    int32_t rel0 = (int32_t)(T0 + A2 * c0 - lo), rel1 = (int32_t)(hi - (T0 + A2 * c1));
+    int cnt = 0;
+    for (int l = 0; l < nl; l++) {
+        int cl0 = (int)(c0 < 0 ? 0 : c0), cl1 = (int)(c1 > nc - 1 ? nc - 1 : c1);
+        if (cl0 <= cl1) {
+            const int32_t *xl = (rows ? x + (size_t)l * p.xs0 : xT + (size_t)l * p.xs1) + FP;
+            uint32_t zs = (uint32_t)rel0 + (uint32_t)(cl0 - (int)c0) * (uint32_t)A2 + (uint32_t)p.DW;   /* t - lo + DW of voxel cl0, mod 2^32 */
+            for (int c = cl0 + tid; c <= cl1; c += FBS) {
+                int q; uint32_t rem;
+                split<P2>(p, zs + (uint32_t)(c - cl0) * (uint32_t)A2, q, rem);
+                int k0 = q - NB;
+                if (k0 < -(NB - 1) || k0 >= FBS) continue;
+                int32_t xv = __ldg(xl + (mir ? nc - 1 - c : c));
+                int pv; int32_t xn, prev = 0;
+                fpiece(tb, ffrac(p, rem), pv, xn);
+                #pragma unroll
+                for (int e = 1; e <= NB; e++) {
+                    int32_t cur = e == NB ? one : min(max(fedge(tb + 12 * e, pv, xn), prev), one);
+                    int bin = k0 + e - 1;
+                    if ((unsigned)bin < (unsigned)FBS) atomicAdd(&acc[bin], (cur - prev) * xv);
+                    prev = cur;
+                }
+            }
+        }
+        rel0 += d; rel1 -= d;
+        if (rel0 < 0) { rel0 += A2; c0++; } else if (rel0 >= A2) { rel0 -= A2; c0--; }
+        if (rel1 < 0) { rel1 += A2; c1--; } else if (rel1 >= A2) { rel1 -= A2; c1++; }
+        if (++cnt == p.wint) { __syncthreads(); sum += acc[tid]; acc[tid] = 0; __syncthreads(); cnt = 0; }
+    }
+    __syncthreads();
+    sum += acc[tid];
+    if (kt + tid < p.ndet) y[(size_t)a * p.ndet + kt + tid] = sum;
 }
 
 /* back: as back_kernel; the angle tables are staged in shared memory with the other per-angle constants */
-template <int NB>
+template <int NB, bool I32, bool P2>
 __global__ void __launch_bounds__(BQ * BR) back_fast_kernel(Pd p, const int32_t *yp, int64_t *x)
 {
     const int BCF = NB <= 4 ? 128 : 64;
@@ -572,6 +681,8 @@ __global__ void __launch_bounds__(BQ * BR) back_fast_kernel(Pd p, const int32_t 
     int cb = blockIdx.x * BQ, rb = blockIdx.y * BR;
     int dx = threadIdx.x, dy = threadIdx.y, tid = dy * BQ + dx;
     int64_t sum[4] = {0, 0, 0, 0};
+    typename Acc<I32>::T acc[4] = {0, 0, 0, 0};
+    int cnt = 0;
     const int32_t one = (int32_t)((int64_t)1 << p.W);
     for (int a0 = 0; a0 < p.nangle; a0 += BCF) {
         int na = p.nangle - a0 < BCF ? p.nangle - a0 : BCF;
@@ -597,27 +708,31 @@ __global__ void __launch_bounds__(BQ * BR) back_fast_kernel(Pd p, const int32_t 
             #pragma unroll
             for (int qd = 0; qd < 4; qd++) {
                 int q; uint32_t rem;
-                split(p, fbs[j][qd] + pt, q, rem);
-                int k = kbs[j][qd] + q;
-                k = k < -BP ? -BP : (k > p.ndet ? p.ndet : k);
+                split<P2>(p, fbs[j][qd] + pt, q, rem);
+                int k = max(min(kbs[j][qd] + q, p.ndet), -BP);
                 const int32_t *ya = yrow + k;
                 int pv; int32_t xn, prev = 0;
                 fpiece(tb, ffrac(p, rem), pv, xn);
-                int64_t s = 0;
+                typename Acc<I32>::T s = 0;
                 #pragma unroll
                 for (int e = 1; e <= NB; e++) {
                     int32_t cur = e == NB ? one : min(max(fedge(tb + 12 * e, pv, xn), prev), one);
-                    s += (int64_t)(cur - prev) * (int64_t)__ldg(ya + e - 1);
+                    s += (typename Acc<I32>::T)(cur - prev) * (typename Acc<I32>::T)__ldg(ya + e - 1);
                     prev = cur;
                 }
-                sum[qd] += s;
+                acc[qd] += s;
+            }
+            if (I32 && ++cnt == p.wint) {
+                #pragma unroll
+                for (int qd = 0; qd < 4; qd++) { sum[qd] += acc[qd]; acc[qd] = 0; }
+                cnt = 0;
             }
         }
     }
     #pragma unroll
     for (int qd = 0; qd < 4; qd++) {
         int c = cb + dx + (qd & 1) * Gx, r = rb + dy + (qd >> 1) * Gy;
-        if (r < p.n0 && c < p.n1) { size_t v = (size_t)r * p.n1 + c; x[v] = p.mask[v] ? sum[qd] : 0; }
+        if (r < p.n0 && c < p.n1) { size_t v = (size_t)r * p.n1 + c; x[v] = p.mask[v] ? sum[qd] + acc[qd] : 0; }
     }
 }
 
@@ -645,9 +760,11 @@ static int fast_nb(const int64_t *plan, const Host *h, Pd *p)
     const int64_t *fr = plan + plan[H_OFFF];
     int64_t rm = 0, U, B;
     int a, nb;
+    p->jsm = 1;
     for (a = 0; a < h->nangle; a++) {
         int64_t R = fr[(size_t)FSLOT * a + (h->kind == CS_JOSEPH ? F_MX : F_R)];
         if (R > rm) rm = R;
+        if ((uint64_t)fr[(size_t)FSLOT * a + F_RJ] >> (h->G + 3)) p->jsm = 0;
     }
     if (h->kind == CS_JOSEPH) { if (rm > h->DW || h->DW >= ((int64_t)1 << 29)) return 0; nb = 2; U = 2 * h->DW; }
     else { U = h->DW; nb = h->kind == CS_NEAREST ? 1 : (int)(2 * rm / h->DW) + 2; }
@@ -659,14 +776,48 @@ static int fast_nb(const int64_t *plan, const Host *h, Pd *p)
     p->us = (U & (U - 1)) == 0 ? __builtin_ctzll((unsigned long long)U) : -1;
     p->mask32 = (uint32_t)(U - 1);
     p->ystride = h->ndet + 2 * BP;
+    if ((int64_t)p->ystride * h->nangle >= ((int64_t)1 << 30)) return 0;   /* 32-bit element offsets */
     return nb;
+}
+
+/* Steps (lines forward, angles back) whose products can be summed in int32 without overflow, from the largest
+ * |input| vmax: 2^31 / (bound of one step); 0 = int64 only. One step adds at most nbin (back) or nv (forward)
+ * products of weight <= wmax; STRIP, STRIP_FAST and NEAREST back: the weights of a voxel sum to 2^W. */
+static int wint_calc(const int64_t *plan, const Host *h, int fwd, int64_t vmax, int nbin)
+{
+    const int64_t *fr = plan + plan[H_OFFF];
+    int64_t wmax = (int64_t)1 << h->W, cnt = fwd ? 0 : (h->kind == CS_STRIP || h->kind == CS_STRIP_FAST || h->kind == CS_NEAREST ? 1 : nbin);
+    int a;
+    for (a = 0; a < h->nangle; a++) {
+        const int64_t *s = fr + (size_t)FSLOT * a;
+        int64_t A = llabs(s[F_CQ]) >= llabs(s[F_SQ]) ? llabs(s[F_CQ]) : llabs(s[F_SQ]);
+        if (h->kind == CS_LINE && s[F_HMX] > wmax) wmax = s[F_HMX];
+        if (h->kind == CS_JOSEPH) {
+            int64_t w = (int64_t)(((unsigned __int128)(2 * s[F_MX]) * (unsigned __int128)s[F_RJ]) >> (h->G + 3));
+            if (w > wmax) wmax = w;
+        }
+        if (fwd) {   /* voxels of one line that can have weight: JOSEPH 2; others the window span / voxel step */
+            int64_t span = h->kind == CS_JOSEPH ? 0 : (h->kind == CS_STRIP_FAST ? (int64_t)nbin * h->DW
+                          : 2 * (h->kind == CS_NEAREST ? 0 : s[F_R]) + h->DW);
+            int64_t nv = h->kind == CS_JOSEPH ? 2 : span / (2 * A) + 2;
+            if (nv > cnt) cnt = nv;
+        }
+    }
+    if (vmax < 1) vmax = 1;
+    if (h->kind == CS_JOSEPH && !fwd) cnt = 2;
+    {   /* h->W <= 28 and vmax < 2^31: split the division to stay in int64 */
+        int64_t b = cnt * wmax;
+        if (b >= ((int64_t)1 << 31) || vmax >= ((int64_t)1 << 31) / b) return 0;
+        int64_t n = (((int64_t)1 << 31) - 1) / (b * vmax);
+        return n > 1000000000 ? 1000000000 : (int)n;
+    }
 }
 
 static int run(const int64_t *plan, const void *in, void *out, int fwd)
 {
     Host h;
     int err = hload(plan, &h), ret = 0;
-    int64_t bnd[2], top, nv, i, nin, nout;
+    int64_t bnd[2], top, nv, i, nin, nout, vmax = 0;
     int64_t *dfr = NULL, *dout = NULL;
     uint8_t *dmask = NULL;
     int32_t *din = NULL, *dxm = NULL, *dxT = NULL;
@@ -691,6 +842,7 @@ static int run(const int64_t *plan, const void *in, void *out, int fwd)
         for (i = 0; i < nv; i++) {
             int64_t xv = x[i];
             if (mask[i] && (xv > bnd[0] || xv < -bnd[0])) return CS_ERR_RANGE;
+            if (mask[i] && llabs(xv) > vmax) vmax = llabs(xv);
         }
         nin = nv; nout = h.nrow;
     } else {
@@ -698,6 +850,7 @@ static int run(const int64_t *plan, const void *in, void *out, int fwd)
         for (i = 0; i < h.nrow; i++) {
             int64_t yv = y[i];
             if (yv > bnd[1] || yv < -bnd[1]) return CS_ERR_RANGE;
+            if (llabs(yv) > vmax) vmax = llabs(yv);
         }
         nin = h.nrow; nout = nv;
     }
@@ -722,6 +875,9 @@ static int run(const int64_t *plan, const void *in, void *out, int fwd)
         cudaMemcpy(dtab, htab, sizeof(int32_t) * 12 * NBT * h.nangle, cudaMemcpyHostToDevice);
         p.tab = dtab;
     }
+    p.wint = 0;
+    if (!getenv("CELLSPLIT_NO_I32"))
+        p.wint = wint_calc(plan, &h, fwd, vmax, h.kind == CS_STRIP_FAST ? NBT : (nbf > 0 ? nbf : 4));
     cudaEventCreate(&e0); cudaEventCreate(&e1); cudaEventCreate(&e2);
     cudaEventRecord(e0);
     if (fwd) {
@@ -733,7 +889,10 @@ static int run(const int64_t *plan, const void *in, void *out, int fwd)
         cudaEventRecord(e2);
         dim3 fg(h.nangle, (h.ndet + FBS - 1) / FBS);
         if (h.ndet < 32) fg = dim3((unsigned)(((int64_t)h.nangle * h.ndet + FBS - 1) / FBS), 1);
-        if (h.kind == CS_STRIP_FAST) {
+        if (h.kind == CS_STRIP_FAST && p.wint > 0 && h.ndet >= 32 && (int64_t)(FBS + NBT + 2) * h.DW < ((int64_t)1 << 32)) {
+#define FV(NBV) if (NBT == NBV) { if (p.us >= 0) fwd_fast_v_kernel<NBV, true><<<fg, FBS>>>(p, dxm, dxT, dout); else fwd_fast_v_kernel<NBV, false><<<fg, FBS>>>(p, dxm, dxT, dout); }
+            FV(2) else FV(3) else FV(4) else FV(8)
+        } else if (h.kind == CS_STRIP_FAST) {
             if (NBT == 2) fwd_fast_kernel<2><<<fg, FBS>>>(p, dxm, dxT, dout);
             else if (NBT == 3) fwd_fast_kernel<3><<<fg, FBS>>>(p, dxm, dxT, dout);
             else if (NBT == 4) fwd_fast_kernel<4><<<fg, FBS>>>(p, dxm, dxT, dout);
@@ -743,26 +902,29 @@ static int run(const int64_t *plan, const void *in, void *out, int fwd)
         else if (h.kind == CS_JOSEPH) fwd_kernel<CS_JOSEPH><<<fg, FBS>>>(p, dxm, dxT, dout);
         else fwd_kernel<CS_NEAREST><<<fg, FBS>>>(p, dxm, dxT, dout);
     } else if (nbf > 0) {
+#define BK1(IV, PV, ...) { const bool I = IV, P = PV; __VA_ARGS__<<<bg, bb>>>(p, dyp, dout); }
+#define BK(...) do { if (p.wint) { if (p.us >= 0) BK1(true, true, __VA_ARGS__) else BK1(true, false, __VA_ARGS__) } \
+                     else { if (p.us >= 0) BK1(false, true, __VA_ARGS__) else BK1(false, false, __VA_ARGS__) } } while (0)
         dim3 bg((h.n1 + 2 * BQ - 1) / (2 * BQ), (h.n0 + 2 * BR - 1) / (2 * BR)), bb(BQ, BR);
         if (cudaMalloc(&dyp, sizeof(int32_t) * (size_t)p.ystride * h.nangle)) { ret = CS_ERR_SPACE; goto done; }
         cudaMemset(dyp, 0, sizeof(int32_t) * (size_t)p.ystride * h.nangle);
         pad_kernel<<<(unsigned)((nin + 255) / 256), 256>>>(din, dyp, h.ndet, p.ystride, nin);
         cudaEventRecord(e2);
         if (h.kind == CS_STRIP_FAST) {
-            if (NBT == 2) back_fast_kernel<2><<<bg, bb>>>(p, dyp, dout);
-            else if (NBT == 3) back_fast_kernel<3><<<bg, bb>>>(p, dyp, dout);
-            else if (NBT == 4) back_fast_kernel<4><<<bg, bb>>>(p, dyp, dout);
-            else back_fast_kernel<8><<<bg, bb>>>(p, dyp, dout);
+            if (NBT == 2) BK(back_fast_kernel<2, I, P>);
+            else if (NBT == 3) BK(back_fast_kernel<3, I, P>);
+            else if (NBT == 4) BK(back_fast_kernel<4, I, P>);
+            else BK(back_fast_kernel<8, I, P>);
         } else if (h.kind == CS_STRIP) {
-            if (nbf == 2) back_kernel<CS_STRIP, 2><<<bg, bb>>>(p, dyp, dout);
-            else if (nbf == 3) back_kernel<CS_STRIP, 3><<<bg, bb>>>(p, dyp, dout);
-            else back_kernel<CS_STRIP, 4><<<bg, bb>>>(p, dyp, dout);
+            if (nbf == 2) BK(back_kernel<CS_STRIP, 2, I, P>);
+            else if (nbf == 3) BK(back_kernel<CS_STRIP, 3, I, P>);
+            else BK(back_kernel<CS_STRIP, 4, I, P>);
         } else if (h.kind == CS_LINE) {
-            if (nbf == 2) back_kernel<CS_LINE, 2><<<bg, bb>>>(p, dyp, dout);
-            else if (nbf == 3) back_kernel<CS_LINE, 3><<<bg, bb>>>(p, dyp, dout);
-            else back_kernel<CS_LINE, 4><<<bg, bb>>>(p, dyp, dout);
-        } else if (h.kind == CS_JOSEPH) back_kernel<CS_JOSEPH, 2><<<bg, bb>>>(p, dyp, dout);
-        else back_kernel<CS_NEAREST, 1><<<bg, bb>>>(p, dyp, dout);
+            if (nbf == 2) BK(back_kernel<CS_LINE, 2, I, P>);
+            else if (nbf == 3) BK(back_kernel<CS_LINE, 3, I, P>);
+            else BK(back_kernel<CS_LINE, 4, I, P>);
+        } else if (h.kind == CS_JOSEPH) BK(back_kernel<CS_JOSEPH, 2, I, P>);
+        else BK(back_kernel<CS_NEAREST, 1, I, P>);
     } else {
         dim3 bg((h.n1 + BX - 1) / BX, (h.n0 + BY - 1) / BY), bb(BX, BY);
         cudaEventRecord(e2);

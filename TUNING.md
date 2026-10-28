@@ -442,3 +442,33 @@ On the GPU the fast back is 2.2x faster than strip; the fast forward is
 1.25x slower (each (bin, voxel) pair re-evaluates the voxel's edges up to
 that bin because of the running max, over a wider voxel window). A cheaper
 exact forward is open.
+
+## Round 13: CUDA int32 accumulation, JOSEPH at nabu/ASTRA level, voxel-major fast forward
+
+Gates quick and full (backend line checked), racecheck / synccheck /
+memcheck clean; int32-accumulation runs equal to int64-only runs
+(CELLSPLIT_NO_I32=1) in 648 calls. Kernel ms, L40S, N = 2048 (N = 1024), W = 14:
+
+| kind | fwd | back |
+|---|---|---|
+| strip | 58.4 (7.9) | 34.2 (5.2) |
+| line | 32.2 (4.3) | 20.3 (3.2) |
+| nearest | 19.1 (2.6) | 4.9 (0.8) |
+| joseph | 10.2 (1.4) | 7.6 (1.1) |
+| strip_fast | 38.5 (5.2) | 19.3 (2.8) |
+| ASTRA CUDA | 8.8 (1.7) | 9.2 (1.8) |
+| nabu back | | 7.8 |
+
+- int32 accumulation (chunks sized on the host from max |input| and max
+  weight, widened to int64): 2-18% (the GPU is limited by weights and
+  indexing; at W = 24 it mostly falls back to int64).
+- JOSEPH back 12.0 -> 7.5 ms: 32-bit umulhi hat weight (exact when
+  RJ < 2^(G+3), host-checked), compile-time power-of-two bin split, IMNMX
+  clamps, 32-bit offsets. SASS: 86 instructions per angle for 4 voxels (nabu
+  non-texture: 154 incl. branches and the shared fetch).
+- JOSEPH forward 13.1 -> 10.2 ms (ASTRA 8.8; at N = 1024 ours 1.4 vs 1.7).
+- strip_fast forward 79.9 -> 38.4 ms: voxel-major, one block per (angle, 128
+  bins); each voxel's weights evaluated once and added with shared-memory
+  int32 atomicAdd, widened to int64 every wint lines. Integer sums: the
+  result does not depend on order (bit-exact), but it uses atomics.
+- Not exercised by the gates: the JOSEPH path when RJ >= 2^(G+3).
