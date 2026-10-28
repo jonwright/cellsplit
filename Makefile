@@ -30,6 +30,13 @@ build/libcellsplit_%.so: src/%/tomo2d.c include/cellsplit/tomo2d.h
 	mkdir -p build
 	$(CC) $(CFLAGS) -shared -o $@ $< -lm
 
+# spmv: stored sparse products (not in VARIANTS)
+.PHONY: spmv
+spmv: build/libcellsplit_spmv.so
+build/libcellsplit_spmv.so: src/spmv/spmv.c
+	mkdir -p build
+	$(CC) -O3 -march=native -fopenmp -std=c99 -fPIC -Wall -Wextra -shared -o $@ $<
+
 # cuda: not in VARIANTS. CPU code of scalar_inc for the plan / sparse calls, CUDA forward / back.
 cuda: build/libcellsplit_cuda.so
 build/cuda_cpu.o: src/scalar_inc/tomo2d.c include/cellsplit/tomo2d.h
