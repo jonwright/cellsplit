@@ -99,6 +99,18 @@ int cs_tomo2d_csr(const int64_t *plan, int64_t *indptr, int32_t *indices, uint32
 int cs_tomo2d_csc(const int64_t *plan, int64_t *indptr, int32_t *indices, uint32_t *data,
                   int64_t nnz, int nthreads);
 
+/* Sizes, for memory planning before any build (exact; one counting pass).
+ * sizes[0] nnz        nonzero weights
+ * sizes[1] nruns      runs: maximal sets of consecutive voxel indices within a
+ *                     CSR row (row-major voxel order), over all rows
+ * sizes[2] bytes of CSR with uint32 weights: 8 nnz + 8 (nrow + 1)
+ * sizes[3] bytes of CSR with uint16 weights (W <= 15, else -1): 6 nnz + 8 (nrow + 1)
+ * sizes[4] bytes of runs with uint16 weights (W <= 15, else -1):
+ *          2 nnz + 6 nruns + 8 (nrow + 1)   (int32 start + uint16 length per run;
+ *          a run longer than 65535 counts as several)
+ * Compressed sizes are not predicted; bench/compress_matrix.py measures them. */
+int cs_tomo2d_sizes(const int64_t *plan, int64_t *sizes, int nthreads);
+
 #ifdef __cplusplus
 }
 #endif

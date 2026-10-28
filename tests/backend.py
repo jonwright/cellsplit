@@ -75,6 +75,11 @@ class Backend(object):
         _chk(self.nnz_rc(plan, n, nthreads), "nnz")
         return int(n[0])
 
+    def sizes(self, plan, nthreads=0):
+        out = np.zeros(5, np.int64)
+        _chk(self.sizes_rc(plan, out, nthreads), "sizes")
+        return out.tolist()
+
     def _sparse(self, plan, fn, nptr, nthreads):
         nnz = self.nnz(plan, nthreads)
         indptr = np.zeros(nptr + 1, np.int64)
@@ -176,6 +181,14 @@ class CBackend(Backend):
     def nnz_rc(self, plan, n, nthreads):
         return self.lib.cs_tomo2d_nnz(_P(plan.buf, ctypes.c_int64), _P(n, ctypes.c_int64), nthreads)
 
+    def sizes_rc(self, plan, out, nthreads):
+        f = getattr(self.lib, "cs_tomo2d_sizes", None)
+        if f is None:
+            raise CSError(CS_ERR_ARG, "cs_tomo2d_sizes (missing from this library)")
+        f.argtypes = [ctypes.POINTER(ctypes.c_int64), ctypes.POINTER(ctypes.c_int64), ctypes.c_int]
+        f.restype = ctypes.c_int
+        return f(_P(plan.buf, ctypes.c_int64), _P(out, ctypes.c_int64), nthreads)
+
     def _sp(self, name, plan, indptr, indices, data, nnz, nthreads):
         return getattr(self.lib, "cs_tomo2d_" + name)(
             _P(plan.buf, ctypes.c_int64), _P(indptr, ctypes.c_int64), _P(indices, ctypes.c_int32),
@@ -275,6 +288,10 @@ class OracleBackend(Backend):
         n[0] = len(plan.ent)
         return 0
 
+    def sizes_rc(self, plan, out, nthreads):
+        out[:] = expected_sizes(sorted(plan.ent), plan.nrow, plan.W)
+        return 0
+
     def _fill(self, plan, ent, nptr, key, indptr, indices, data, nnz):
         if nnz < len(ent):
             return CS_ERR_SPACE
@@ -294,6 +311,21 @@ class OracleBackend(Backend):
     def csc_rc(self, plan, indptr, indices, data, nnz, nthreads):
         return self._fill(plan, sorted(plan.ent, key=lambda e: (e[1], e[0])), plan.nvox, 1,
                           indptr, indices, data, nnz)
+
+
+def expected_sizes(ent, nrow, W):
+    """The header's cs_tomo2d_sizes from (row, voxel, weight) entries sorted by (row, voxel)."""
+    nnz, nruns, prev, run = len(ent), 0, None, 0
+    for i, v, w in ent:
+        if prev is not None and prev[0] == i and prev[1] + 1 == v and run < 65535:
+            run += 1
+        else:
+            nruns, run = nruns + 1, 1
+        prev = (i, v)
+    ptr = 8 * (nrow + 1)
+    small = W <= 15
+    return [nnz, nruns, 8 * nnz + ptr, 6 * nnz + ptr if small else -1,
+            2 * nnz + 6 * nruns + ptr if small else -1]
 
 
 def get_backend(spec=None):
