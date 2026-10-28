@@ -292,3 +292,26 @@ Conclusion: the multiply-accumulate is not the cost; computing the weights
 and the indexing are. Narrow data types give 3-30%. Not ported to AVX2
 (vpmaddwd would gain less). The lever is the weight computation itself
 (per-angle polynomial "fast" family; symmetric-angle sharing).
+
+## Matrix size and compression (bench/compress_matrix.py)
+
+Grid N = 512, N angles over [0, pi), ndet = N, G = 24, W = 15 (weights fit
+u16). Layouts: CSR (u32 weights, int32 indices, int64 indptr) and runs
+(u16 weights; per row, runs of consecutive voxel indices: int32 start, u16
+length). blosc2 3.0, clevel 5, best of lz4/zstd x shuffle/bitshuffle per array.
+
+| kind | layout | raw B/nnz | compressed B/nnz (best) | lz4+shuffle B/nnz |
+|---|---|---|---|---|
+| strip | CSR u32 | 8.01 | 0.80 (zstd+shuf, 10x) | 1.22 |
+| strip | runs u16 | 3.69 | 0.74 (5x) | 1.01 |
+| joseph | CSR u32 | 8.01 | 0.27 (30x) | 0.77 |
+| joseph | runs u16 | 4.12 | 0.23 (18x) | 0.57 |
+| nearest | CSR u32 | 8.02 | 0.11 (73x) | 0.38 |
+| nearest | runs u16 | 5.81 | 0.05 (116x) | 0.20 |
+
+nnz per voxel-angle: strip 2.1, joseph 1.7, nearest 0.9. So at N = 2048
+(8.6e9 voxel-angles) strip is ~140 GB as CSR, ~66 GB as raw runs, ~13 GB
+compressed. The matrix is highly redundant (per angle the weights depend only
+on the voxel's offset within a bin), which is what compression finds and what
+on-the-fly computation exploits. Not measured: decompression speed in the
+apply loop.
