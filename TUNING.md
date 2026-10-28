@@ -315,3 +315,27 @@ compressed. The matrix is highly redundant (per angle the weights depend only
 on the voxel's offset within a bin), which is what compression finds and what
 on-the-fly computation exploits. Not measured: decompression speed in the
 apply loop.
+
+## Why the stored matrix loses: perf counters and voxel reordering (N = 1024, W = 15)
+
+perf (one thread; 48-thread counter values unreliable: spin/baseline offset),
+per nonzero for the stored apply, per voxel-angle for on the fly:
+
+| | instructions | cycles | IPC | fills from beyond L2 |
+|---|---|---|---|---|
+| stored CSR fwd, joseph | 6.1 | 5.5 | 1.1 | 0.65 |
+| stored CSC back, joseph | 6.2 | 6.0 | 1.0 | 0.82 |
+| stored CSR fwd, strip | 6.2 | 5.8 | 1.1 | 0.63 |
+| on the fly fwd, joseph | 3.8 | 2.2 | 1.7 | 0.23 |
+| on the fly back, joseph | 4.9 | 2.2 | 2.3 | 0.02 |
+| on the fly fwd, strip | 22.5 | 13.7 | 1.7 | 0.23 |
+
+The matrix stream is ~0.09 cache lines per nonzero (6 bytes), so most of
+the 0.65-0.82 L2 misses per nonzero are the scattered reads of the input
+vector (a ray's voxels are a volume row apart). Renumbering voxels in 16 x 16
+tiles (results exact) cuts the stored forward to 0.43-0.46x at one thread
+and 0.57-0.61x at 48 threads; the back only to 0.76-0.86x (its scattered
+reads are over y, which the reordering leaves alone). Even tiled, stored
+joseph forward is 1.24 s vs 0.66 s on the fly (1 thread) and 0.064 s vs
+0.018 s (48 threads). The DRAM-fill counter (~1.2 B per nonzero) misses
+prefetched traffic, so DRAM bytes are not measured.
