@@ -69,6 +69,33 @@ AI void macc(V w, V y, V *ae, V *ao)
     *ao = _mm512_add_epi64(*ao, _mm512_mul_epi32(_mm512_srli_epi64(w, 32), _mm512_srli_epi64(y, 32)));
 }
 
+/* int16 path (VNNI): weights (< 2^15 when W <= 14) and values (|v| <= 32768) as int16 pairs, one
+ * _mm512_dpwssd_epi32 per 16 lanes = two exact products added into an int32 lane. The int32 lanes are
+ * widened into the int64 even / odd accumulators before they can overflow: every pair-op adds at most
+ * 2 wmax vmax in absolute value, so after wint ops of 2^31 / (2 wmax vmax) / ops-per-step steps. */
+AI V pk2(V lo, V hi) { return _mm512_mask_blend_epi16(0xAAAAAAAA, lo, _mm512_slli_epi32(hi, 16)); }
+
+AI void widen(V *a3, V *ae, V *ao)
+{
+    *ae = _mm512_add_epi64(*ae, _mm512_srai_epi64(_mm512_slli_epi64(*a3, 32), 32));
+    *ao = _mm512_add_epi64(*ao, _mm512_srai_epi64(*a3, 32));
+    *a3 = vzero();
+}
+
+/* steps (angles or lines) between widenings for ops dpwssd per step; 0 = int16 path not usable */
+static int i16_interval(const P *p, const int64_t *plan, int64_t vmax, int ops)
+{
+    const int64_t *fr = plan + plan[H_OFFF];
+    int64_t wmax = (int64_t)1 << p->W, a, nsafe;
+    const char *e = getenv("CELLSPLIT_NO_I16");
+    if (p->W > 14 || vmax > 32768 || (e != NULL && e[0] == '1')) return 0;
+    if (p->kind == CS_LINE)
+        for (a = 0; a < p->nangle; a++) if (fr[(size_t)FSLOT * a + F_HMX] > wmax) wmax = fr[(size_t)FSLOT * a + F_HMX];
+    if (wmax >= 32768) return 0;
+    nsafe = (((int64_t)1 << 31) - 1) / (2 * wmax * (vmax > 0 ? vmax : 1));
+    return (int)(nsafe / ops > 1000000 ? 1000000 : nsafe / ops);
+}
+
 /* per-angle constants broadcast to vectors */
 typedef struct {
     V R, r, R2, r2, mn, RMNl, RMNh, RMXl, RMXh, HMX, edge, DW, one, half, mx2, RJl, RJh;
@@ -185,7 +212,7 @@ typedef struct {
     int n0, n1, ndet, nangle, kind, nb_bins, al, W, K;
     int64_t DW, U;
     uint32_t U32, recip32, mask32;
-    int us, ystride, usewin;
+    int us, ystride, usewin, wint;   /* wint > 0: int16 path, yp holds pairs (y[k], y[k+1]) */
     const int64_t *fr;
     const uint8_t *mask;
     const int32_t *yp;
@@ -224,8 +251,8 @@ static int back_ok(const P *p, const int64_t *plan, BK *b)
 }
 
 /* one 16-voxel vector, one angle. fr = fb + bias + position offset (u32 lanes), kbv = kb - nbias (+1 JOSEPH) */
-AI void bchunk(const BK *b, int kind, int NB, int sm, int win, int dec, const WC *c, V fr, V kbv,
-               const int32_t *yrow, V *ae, V *ao)
+AI void bchunk(const BK *b, int kind, int NB, int sm, int win, int dec, int i16, const WC *c, V fr, V kbv,
+               const int32_t *yrow, V *ae, V *ao, V *a3)
 {
     V q, rem, k, idx = vzero(), w0 = vzero(), w1 = vzero();
     if (b->us >= 0) {
@@ -252,7 +279,32 @@ AI void bchunk(const BK *b, int kind, int NB, int sm, int win, int dec, const WC
     }
 #define YF(j) (win ? _mm512_permutex2var_epi32(w0, _mm512_add_epi32(idx, set1(j)), w1) \
                    : _mm512_i32gather_epi32(_mm512_add_epi32(k, set1(j)), (const void *)yrow, 4))
-    if (kind == CS_NEAREST) {
+    if (i16) {
+        if (kind == CS_NEAREST) {
+            *a3 = _mm512_dpwssd_epi32(*a3, c->one, YF(0));
+        } else if (kind == CS_JOSEPH) {
+            V d0 = _mm512_sub_epi32(_mm512_sub_epi32(set1((int32_t)b->U32), c->mx2), rem);
+            V d1 = _mm512_add_epi32(d0, set1((int32_t)b->U32));
+            *a3 = _mm512_dpwssd_epi32(*a3, pk2(jw_v(d0, c), jw_v(d1, c)), YF(0));
+        } else {
+            V u = _mm512_sub_epi32(_mm512_sub_epi32(vzero(), c->R), rem), w[4];
+            int j;
+            if (kind == CS_STRIP) {
+                V prev = phi_v(u, c, sm);
+                for (j = 0; j < NB; j++) {
+                    V cur;
+                    u = _mm512_add_epi32(u, c->DW);
+                    cur = phi_v(u, c, sm);
+                    w[j] = _mm512_sub_epi32(cur, prev);
+                    prev = cur;
+                }
+            } else {
+                for (j = 0; j < NB; j++) { w[j] = wgt_v(CS_LINE, u, c, sm); u = _mm512_add_epi32(u, c->DW); }
+            }
+            *a3 = _mm512_dpwssd_epi32(*a3, pk2(w[0], w[1]), YF(0));
+            if (NB > 2) *a3 = _mm512_dpwssd_epi32(*a3, pk2(w[2], NB > 3 ? w[3] : vzero()), YF(2));
+        }
+    } else if (kind == CS_NEAREST) {
         macc(c->one, YF(0), ae, ao);
     } else if (kind == CS_JOSEPH) {
         V d0 = _mm512_sub_epi32(_mm512_sub_epi32(set1((int32_t)b->U32), c->mx2), rem);
@@ -280,8 +332,8 @@ AI void bchunk(const BK *b, int kind, int NB, int sm, int win, int dec, const WC
 #undef YF
 }
 
-AI void brows(const BK *b, int kind, int NB, int sm, int win, int dec, const WC *c, uint32_t fb, int32_t kb,
-              int32_t al2C, int32_t al2S, const int32_t *yrow, V *ae, V *ao)
+AI void brows(const BK *b, int kind, int NB, int sm, int win, int dec, int i16, const WC *c, uint32_t fb, int32_t kb,
+              int32_t al2C, int32_t al2S, const int32_t *yrow, V *ae, V *ao, V *a3)
 {
     V lane = _mm512_mullo_epi32(_mm512_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15), set1(al2C));
     V kbv = set1(kb), stp = set1(16 * al2C);
@@ -289,7 +341,7 @@ AI void brows(const BK *b, int kind, int NB, int sm, int win, int dec, const WC 
     for (dy = 0; dy < TRH; dy++) {
         V fr = _mm512_add_epi32(set1((int32_t)fb - dy * al2S), lane);
         for (ch = 0; ch < TCH; ch++) {
-            bchunk(b, kind, NB, sm, win, dec, c, fr, kbv, yrow, &ae[dy * TCH + ch], &ao[dy * TCH + ch]);
+            bchunk(b, kind, NB, sm, win, dec, i16, c, fr, kbv, yrow, &ae[dy * TCH + ch], &ao[dy * TCH + ch], &a3[dy * TCH + ch]);
             fr = _mm512_add_epi32(fr, stp);
         }
     }
@@ -297,12 +349,13 @@ AI void brows(const BK *b, int kind, int NB, int sm, int win, int dec, const WC 
 
 AI void back_tile_k(const BK *b, const P *p, int kind, int NB, int tr, int tc)
 {
-    V ae[TRH * TCH], ao[TRH * TCH];
+    V ae[TRH * TCH], ao[TRH * TCH], a3[TRH * TCH];
+    int cnt = 0;
     uint32_t fbs[AC];
     int32_t kbs[AC];
     int rb = tr * TRH, cb = tc * TCW, a0, j, i, dy, ch;
     const int al = kind == CS_JOSEPH ? 2 : 1;
-    for (i = 0; i < TRH * TCH; i++) ae[i] = ao[i] = vzero();
+    for (i = 0; i < TRH * TCH; i++) ae[i] = ao[i] = a3[i] = vzero();
     for (a0 = 0; a0 < b->nangle; a0 += AC) {
         int na = b->nangle - a0 < AC ? b->nangle - a0 : AC;
         for (j = 0; j < na; j++) {
@@ -326,15 +379,20 @@ AI void back_tile_k(const BK *b, const P *p, int kind, int NB, int tr, int tc)
             int dec = al2C < 0;
             WC c;
             wc_make(&c, p, s);
-            if (c.sm) {
-                if (win) brows(b, kind, NB, 1, 1, dec, &c, fbs[j], kbs[j], al2C, al2S, yrow, ae, ao);
-                else brows(b, kind, NB, 1, 0, dec, &c, fbs[j], kbs[j], al2C, al2S, yrow, ae, ao);
+#define BR(SM, WIN, I16) brows(b, kind, NB, SM, WIN, dec, I16, &c, fbs[j], kbs[j], al2C, al2S, yrow, ae, ao, a3)
+            if (b->wint) {
+                if (c.sm) { if (win) BR(1, 1, 1); else BR(1, 0, 1); }
+                else { if (win) BR(0, 1, 1); else BR(0, 0, 1); }
+                if (++cnt == b->wint) { for (i = 0; i < TRH * TCH; i++) widen(&a3[i], &ae[i], &ao[i]); cnt = 0; }
+            } else if (c.sm) {
+                if (win) BR(1, 1, 0); else BR(1, 0, 0);
             } else {
-                if (win) brows(b, kind, NB, 0, 1, dec, &c, fbs[j], kbs[j], al2C, al2S, yrow, ae, ao);
-                else brows(b, kind, NB, 0, 0, dec, &c, fbs[j], kbs[j], al2C, al2S, yrow, ae, ao);
+                if (win) BR(0, 1, 0); else BR(0, 0, 0);
             }
+#undef BR
         }
     }
+    if (b->wint) for (i = 0; i < TRH * TCH; i++) widen(&a3[i], &ae[i], &ao[i]);
     for (dy = 0; dy < TRH; dy++) {
         int r = rb + dy;
         if (r >= b->n0) continue;
@@ -384,24 +442,41 @@ int cs_tomo2d_back(const int64_t *plan, const int32_t *y, int64_t *x, int nthrea
     int64_t bnd[2], i, bad = 0;
     int32_t *yp;
     size_t ys;
+    int64_t ymax = 0;
     if (err) return err;
     if (x == NULL || y == NULL) return CS_ERR_ARG;
     memset(&b, 0, sizeof b);
     if (!back_ok(&p, plan, &b)) return cs_sc_back(plan, y, x, nthreads);
     cs_tomo2d_bounds(plan, bnd);
     nt = nthr(nthreads);
-    #pragma omp parallel for num_threads(nt) reduction(|:bad)
-    for (i = 0; i < p.nrow; i++) { int64_t yv = y[i]; bad |= (yv > bnd[1] || yv < -bnd[1]); }
+    #pragma omp parallel for num_threads(nt) reduction(|:bad) reduction(max:ymax)
+    for (i = 0; i < p.nrow; i++) {
+        int64_t yv = y[i];
+        bad |= (yv > bnd[1] || yv < -bnd[1]);
+        if (yv > ymax) ymax = yv;
+        if (-yv > ymax) ymax = -yv;
+    }
     if (bad) return CS_ERR_RANGE;
     b.n0 = p.n0; b.n1 = p.n1; b.ndet = p.ndet; b.nangle = p.nangle; b.kind = p.kind; b.W = p.W; b.K = p.K;
     b.DW = p.DW; b.fr = plan + plan[H_OFFF]; b.mask = p.mask; b.x = x;
     b.usewin = CS_WIN && p.ndet >= 64;
+    b.wint = i16_interval(&p, plan, ymax, (p.kind == CS_STRIP || p.kind == CS_LINE) && b.nb_bins > 2 ? 2 : 1);
     b.ystride = p.ndet + BP + (b.usewin ? YR : BP);
     ys = (size_t)b.ystride * p.nangle + 64;
     yp = (int32_t *)calloc(ys, sizeof(int32_t));
     if (yp == NULL) return CS_ERR_SPACE;
     #pragma omp parallel for num_threads(nt)
-    for (t = 0; t < p.nangle; t++) memcpy(yp + (size_t)t * b.ystride + BP, y + (size_t)t * p.ndet, sizeof(int32_t) * p.ndet);
+    for (t = 0; t < p.nangle; t++) {
+        const int32_t *ys_ = y + (size_t)t * p.ndet;
+        int32_t *yr = yp + (size_t)t * b.ystride + BP;
+        if (!b.wint) { memcpy(yr, ys_, sizeof(int32_t) * p.ndet); continue; }
+        {   /* yr[k] = y[k] | y[k + 1] << 16 for k = -1 .. ndet - 1 */
+            int k;
+            yr[-1] = (int32_t)((uint32_t)(uint16_t)0 | ((uint32_t)ys_[0] << 16));
+            for (k = 0; k < p.ndet; k++)
+                yr[k] = (int32_t)((uint32_t)(uint16_t)ys_[k] | (k + 1 < p.ndet ? (uint32_t)ys_[k + 1] << 16 : 0u));
+        }
+    }
     b.yp = yp;
     ntr = (p.n0 + TRH - 1) / TRH; ntc = (p.n1 + TCW - 1) / TCW;
     #pragma omp parallel for num_threads(nt) schedule(dynamic, 1)
@@ -413,6 +488,7 @@ int cs_tomo2d_back(const int64_t *plan, const int32_t *y, int64_t *x, int nthrea
 /* ================= forward ================= */
 typedef struct {
     int n0, n1, ndet, nangle, kind, xs0, xs1;
+    int wint;                /* > 0: int16 path, xm / xT hold pairs (x[i], x[i + 1]) */
     int r0, r1, c0, c1;      /* bounding box of the active voxels (r1 < r0 if none): only these lines are walked */
     int64_t DW;
     const int64_t *fr;
@@ -425,7 +501,7 @@ typedef struct {
                                : _mm512_i32gather_epi32(_mm512_add_epi32(A_, set1(j_)), (const void *)xl, 4))
 
 /* JOSEPH forward, see src/cuda: two voxels per bin and line; rem in [0, S2) is stepped per line */
-AI void fwd_joseph_angle(const FW *f, const P *p, const WC *c, int a, int win)
+AI void fwd_joseph_angle(const FW *f, const P *p, const WC *c, int a, int win, int i16)
 {
     const int64_t *s = f->fr + (size_t)FSLOT * a;
     int64_t Cq = s[F_CQ], Sq = s[F_SQ], E0 = s[F_E0], DW = f->DW, A, T0;
@@ -444,8 +520,8 @@ AI void fwd_joseph_angle(const FW *f, const P *p, const WC *c, int a, int win)
     xbase = (rows ? f->xm : f->xT) + FP;
     for (kc = 0; kc < f->ndet; kc += 16) {
         int32_t remA[16] __attribute__((aligned(64))), cA[16] __attribute__((aligned(64)));
-        V rem, cv, ae = vzero(), ao = vzero(), S2v = set1(S2), stv = set1(step);
-        int n = f->ndet - kc < 16 ? f->ndet - kc : 16;
+        V rem, cv, ae = vzero(), ao = vzero(), a3 = vzero(), S2v = set1(S2), stv = set1(step);
+        int n = f->ndet - kc < 16 ? f->ndet - kc : 16, cnt = 0;
         for (i = 0; i < 16; i++) {
             int64_t e0 = E0 + (int64_t)(kc + i) * DW, V0 = 2 * e0 + DW - 2 * T0, cq = floordiv(V0, S2);
             remA[i] = (int32_t)(V0 - S2 * cq); cA[i] = (int32_t)cq;
@@ -463,11 +539,22 @@ AI void fwd_joseph_angle(const FW *f, const P *p, const WC *c, int a, int win)
                 idx = _mm512_sub_epi32(A0, set1(base));
                 w0 = _mm512_loadu_si512((const void *)(xl + base));
                 w1 = _mm512_loadu_si512((const void *)(xl + base + 16));
-                wa = XF(1, A0, 0); wb = XF(1, A0, sg);
+                if (i16) wa = XF(1, A0, sg > 0 ? 0 : -1); else { wa = XF(1, A0, 0); wb = XF(1, A0, sg); }
             } else {
-                wa = XF(0, A0, 0); wb = XF(0, A0, sg);
+                if (i16) wa = XF(0, A0, sg > 0 ? 0 : -1); else { wa = XF(0, A0, 0); wb = XF(0, A0, sg); }
             }
-            if (c->smj) {
+            if (i16) {
+                V h0, h1;
+                if (c->smj) {
+                    h0 = mulc_shr(_mm512_sub_epi32(S2v, rem), c->RJl, vzero(), 1, c->shK1);
+                    h1 = mulc_shr(rem, c->RJl, vzero(), 1, c->shK1);
+                } else {
+                    h0 = mulc_shr(_mm512_sub_epi32(S2v, rem), c->RJl, c->RJh, 0, c->shK1);
+                    h1 = mulc_shr(rem, c->RJl, c->RJh, 0, c->shK1);
+                }
+                a3 = _mm512_dpwssd_epi32(a3, sg > 0 ? pk2(h0, h1) : pk2(h1, h0), wa);
+                if (++cnt == f->wint) { widen(&a3, &ae, &ao); cnt = 0; }
+            } else if (c->smj) {
                 macc(mulc_shr(_mm512_sub_epi32(S2v, rem), c->RJl, vzero(), 1, c->shK1), wa, &ae, &ao);
                 macc(mulc_shr(rem, c->RJl, vzero(), 1, c->shK1), wb, &ae, &ao);
             } else {
@@ -482,13 +569,14 @@ AI void fwd_joseph_angle(const FW *f, const P *p, const WC *c, int a, int win)
                 rem = _mm512_mask_sub_epi32(rem, m2, rem, S2v); cv = _mm512_mask_add_epi32(cv, m2, cv, set1(1));
             }
         }
+        if (i16) widen(&a3, &ae, &ao);
         store_acc(ae, ao, f->y + (size_t)a * f->ndet + kc, n);
     }
     (void)p;
 }
 
 /* STRIP / LINE / NEAREST forward with a window of nv lattice points per line */
-AI void fwd_win_angle(const FW *f, const P *p, const WC *c, int kind, int a, int nv, int sm, int win)
+AI void fwd_win_angle(const FW *f, const P *p, const WC *c, int kind, int a, int nv, int sm, int win, int i16)
 {
     const int64_t *s = f->fr + (size_t)FSLOT * a;
     int64_t Cq = s[F_CQ], Sq = s[F_SQ], E0 = s[F_E0], DW = f->DW, A, T0;
@@ -507,8 +595,8 @@ AI void fwd_win_angle(const FW *f, const P *p, const WC *c, int kind, int a, int
     xbase = (rows ? f->xm : f->xT) + FP;
     for (kc = 0; kc < f->ndet; kc += 16) {
         int32_t relA[16] __attribute__((aligned(64))), cA[16] __attribute__((aligned(64)));
-        V rel, cu, ae = vzero(), ao = vzero(), A2v = set1(A2), dv = set1(d);
-        int n = f->ndet - kc < 16 ? f->ndet - kc : 16;
+        V rel, cu, ae = vzero(), ao = vzero(), a3 = vzero(), A2v = set1(A2), dv = set1(d);
+        int n = f->ndet - kc < 16 ? f->ndet - kc : 16, cnt = 0;
         for (i = 0; i < 16; i++) {
             int64_t lo = E0 + (int64_t)(kc + i) * DW - Rw, c0l = -floordiv(T0 - lo, A2);
             relA[i] = (int32_t)(T0 + A2 * c0l - lo); cA[i] = (int32_t)c0l;
@@ -526,6 +614,20 @@ AI void fwd_win_angle(const FW *f, const P *p, const WC *c, int kind, int a, int
                 w0 = _mm512_loadu_si512((const void *)(xl + base));
                 w1 = _mm512_loadu_si512((const void *)(xl + base + 16));
             }
+            if (i16) {
+                V wj[NVMAX + 1];
+                for (j = 0; j < nv; j++) { wj[j] = wgt_v(kind, u0, c, sm); u0 = _mm512_sub_epi32(u0, A2v); }
+                for (j = 0; j < nv; j += 2) {
+                    V h = j + 1 < nv ? wj[j + 1] : vzero(), xv, wp;
+                    /* pair array entry i = (x[i], x[i + 1]); for sg < 0 the voxels run downwards */
+                    int off = sg > 0 ? j : (j + 1 < nv ? -(j + 1) : -j);
+                    xv = win ? _mm512_permutex2var_epi32(w0, _mm512_add_epi32(idx, set1(off)), w1)
+                             : _mm512_i32gather_epi32(_mm512_add_epi32(A0, set1(off)), (const void *)xl, 4);
+                    wp = sg > 0 ? pk2(wj[j], h) : (j + 1 < nv ? pk2(h, wj[j]) : pk2(wj[j], h));
+                    a3 = _mm512_dpwssd_epi32(a3, wp, xv);
+                }
+                if (++cnt == f->wint) { widen(&a3, &ae, &ao); cnt = 0; }
+            } else
             for (j = 0; j < nv; j++) {
                 V xv = win ? _mm512_permutex2var_epi32(w0, _mm512_add_epi32(idx, set1(sg * j)), w1)
                            : _mm512_i32gather_epi32(_mm512_add_epi32(A0, set1(sg * j)), (const void *)xl, 4);
@@ -540,6 +642,7 @@ AI void fwd_win_angle(const FW *f, const P *p, const WC *c, int kind, int a, int
                 rel = _mm512_mask_sub_epi32(rel, m2, rel, A2v); cu = _mm512_mask_sub_epi32(cu, m2, cu, set1(1));
             }
         }
+        if (i16) widen(&a3, &ae, &ao);
         store_acc(ae, ao, f->y + (size_t)a * f->ndet + kc, n);
     }
     (void)p;
@@ -555,13 +658,14 @@ static void fwd_angle(const FW *f, const P *p, int a)
     wc_make(&c, p, s);
     if (kind == CS_JOSEPH) {
         win = CS_WIN && (30 * DW) / (4 * A) + 2 <= 31;
-        if (win) fwd_joseph_angle(f, p, &c, a, 1); else fwd_joseph_angle(f, p, &c, a, 0);
+        if (f->wint) { if (win) fwd_joseph_angle(f, p, &c, a, 1, 1); else fwd_joseph_angle(f, p, &c, a, 0, 1); }
+        else if (win) fwd_joseph_angle(f, p, &c, a, 1, 0); else fwd_joseph_angle(f, p, &c, a, 0, 0);
         return;
     }
     nv = (int)((2 * Rw + DW) / (2 * A)) + 1;
     win = CS_WIN && ((15 * DW + 2 * A - 1) / (2 * A) + 1 + nv - 1) <= 31;
-#define FW1(K, SM, W_) fwd_win_angle(f, p, &c, K, a, nv, SM, W_)
-#define FWK(K) if (c.sm) { if (win) FW1(K, 1, 1); else FW1(K, 1, 0); } else { if (win) FW1(K, 0, 1); else FW1(K, 0, 0); }
+#define FW1(K, SM, W_) if (f->wint) fwd_win_angle(f, p, &c, K, a, nv, SM, W_, 1); else fwd_win_angle(f, p, &c, K, a, nv, SM, W_, 0)
+#define FWK(K) if (c.sm) { if (win) { FW1(K, 1, 1); } else { FW1(K, 1, 0); } } else { if (win) { FW1(K, 0, 1); } else { FW1(K, 0, 0); } }
     if (kind == CS_STRIP) { FWK(CS_STRIP) }
     else if (kind == CS_LINE) { FWK(CS_LINE) }
     else { FWK(CS_NEAREST) }
@@ -588,7 +692,7 @@ int cs_tomo2d_forward(const int64_t *plan, const int32_t *x, int64_t *y, int nth
     P p;
     FW f;
     int err = load(plan, &p), nt, a, r, c;
-    int64_t bnd[2], bad = 0, v;
+    int64_t bnd[2], bad = 0, v, xmax = 0;
     int32_t *xm, *xT;
     size_t nm, nT;
     if (err) return err;
@@ -596,8 +700,12 @@ int cs_tomo2d_forward(const int64_t *plan, const int32_t *x, int64_t *y, int nth
     if (!fwd_ok(&p, plan)) return cs_sc_forward(plan, x, y, nthreads);
     cs_tomo2d_bounds(plan, bnd);
     nt = nthr(nthreads);
-    #pragma omp parallel for num_threads(nt) reduction(|:bad)
-    for (v = 0; v < (int64_t)p.n0 * p.n1; v++) { int64_t xv = x[v]; bad |= (p.mask[v] && (xv > bnd[0] || xv < -bnd[0])); }
+    #pragma omp parallel for num_threads(nt) reduction(|:bad) reduction(max:xmax)
+    for (v = 0; v < (int64_t)p.n0 * p.n1; v++) {
+        int64_t xv = x[v];
+        bad |= (p.mask[v] && (xv > bnd[0] || xv < -bnd[0]));
+        if (p.mask[v]) { if (xv > xmax) xmax = xv; if (-xv > xmax) xmax = -xv; }
+    }
     if (bad) return CS_ERR_RANGE;
     f.n0 = p.n0; f.n1 = p.n1; f.ndet = p.ndet; f.nangle = p.nangle; f.kind = p.kind; f.DW = p.DW;
     f.r0 = p.n0; f.r1 = -1; f.c0 = p.n1; f.c1 = -1;
@@ -626,6 +734,34 @@ int cs_tomo2d_forward(const int64_t *plan, const int32_t *x, int64_t *y, int nth
             for (r0 = rr; r0 < rr + 16 && r0 < p.n0; r0++)
                 for (c1 = c; c1 < c + 16 && c1 < p.n1; c1++)
                     xT[(size_t)c1 * f.xs1 + FP + r0] = xm[(size_t)r0 * f.xs0 + FP + c1];
+    }
+    {   /* int16 path: ops per line = pairs of the widest window */
+        int nvm = 2;
+        if (p.kind != CS_JOSEPH) {
+            for (a = 0; a < p.nangle; a++) {
+                const int64_t *s = f.fr + (size_t)FSLOT * a;
+                int64_t A = llabs(s[F_CQ]) >= llabs(s[F_SQ]) ? llabs(s[F_CQ]) : llabs(s[F_SQ]);
+                int nv1 = (int)((2 * (p.kind == CS_NEAREST ? 0 : s[F_R]) + p.DW) / (2 * A)) + 1;
+                if (nv1 > nvm) nvm = nv1;
+            }
+        }
+        f.wint = i16_interval(&p, plan, xmax, p.kind == CS_JOSEPH ? 1 : (nvm + 1) / 2);
+    }
+    if (f.wint) {   /* pairs (x[i], x[i + 1]) in place, increasing i reads the next unchanged value */
+        #pragma omp parallel for num_threads(nt)
+        for (r = 0; r < p.n0; r++) {
+            int32_t *q = xm + (size_t)r * f.xs0;
+            int i;
+            for (i = 0; i < f.xs0 - 1; i++) q[i] = (int32_t)((uint32_t)(uint16_t)q[i] | ((uint32_t)q[i + 1] << 16));
+            q[f.xs0 - 1] = (int32_t)(uint16_t)q[f.xs0 - 1];
+        }
+        #pragma omp parallel for num_threads(nt)
+        for (c = 0; c < p.n1; c++) {
+            int32_t *q = xT + (size_t)c * f.xs1;
+            int i;
+            for (i = 0; i < f.xs1 - 1; i++) q[i] = (int32_t)((uint32_t)(uint16_t)q[i] | ((uint32_t)q[i + 1] << 16));
+            q[f.xs1 - 1] = (int32_t)(uint16_t)q[f.xs1 - 1];
+        }
     }
     f.xm = xm; f.xT = xT;
     #pragma omp parallel for num_threads(nt) schedule(dynamic, 1)

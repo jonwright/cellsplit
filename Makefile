@@ -15,7 +15,7 @@ avx2: build/libcellsplit_avx2.so
 build/libcellsplit_scalar_bf.so: CFLAGS := $(subst -O2,-O3,$(CFLAGS))
 
 # avx512: intrinsics, OpenMP; includes src/scalar_inc/tomo2d.c as the plan code and the fallback
-build/libcellsplit_avx512.so: CFLAGS := $(subst -O2,-O3,$(CFLAGS)) -mavx512f -mavx512bw -mavx512vl -mavx512dq -fopenmp
+build/libcellsplit_avx512.so: CFLAGS := $(subst -O2,-O3,$(CFLAGS)) -mavx512f -mavx512bw -mavx512vl -mavx512dq -mavx512vnni -fopenmp
 build/libcellsplit_avx512.so: src/scalar_inc/tomo2d.c
 
 # avx2: the same design with 8 lanes, no AVX-512

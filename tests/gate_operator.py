@@ -29,9 +29,17 @@ def run(be, full=False):
         else:
             bx, by = be.bounds(p)
         act = np.ones(p.nvox, bool) if c.mask is None else c.mask != 0
-        for rep in range(3):
+        for rep in range(5):
             x = rand_in(rs, p.nvox, bx)
             y = rand_in(rs, p.nrow, by)
+            if rep == 3:                   # small values: int16 fast paths (W <= 14)
+                x = rand_in(rs, p.nvox, min(bx, 300))
+                y = rand_in(rs, p.nrow, min(by, 300))
+            if rep == 4:                   # the int16 edge
+                x = rand_in(rs, p.nvox, min(bx, 32767))
+                y = rand_in(rs, p.nrow, min(by, 32767))
+                x[::7] = -min(bx, 32768)
+                y[::5] = min(by, 32767)
             if rep == 1:                   # all at +bound, then all at -bound
                 x[:] = min(bx, 2 ** 31 - 1)
                 y[:] = -min(by, 2 ** 31 - 1)
@@ -43,7 +51,7 @@ def run(be, full=False):
             x[~act] = 12345                # masked-out voxels are ignored
             assert be.forward(p, x).tolist() == mv(M, x), "forward masked-out input " + ctx
     nr = range_checks(be)
-    return "%d+fixed cases x 3 inputs exact; %d range checks" % (n, nr)
+    return "%d+fixed cases x 5 inputs exact; %d range checks" % (n, nr)
 
 
 def range_checks(be):

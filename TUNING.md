@@ -273,3 +273,22 @@ of avx512 at IPC 2.8-3.8, so only 1.1-1.5x the cycles (Zen 4 double-pumps
 512-bit ops). On Cascade Lake avx512 is 1.5-2.2x faster than avx2 in wall
 time. avx2 instructions / voxel-angle: strip 50.9 / 32.7, line 24.4 / 19.0,
 nearest 11.1 / 3.4, joseph 9.7 / 10.8 (fwd / back).
+
+## Round 9: AVX-512 VNNI int16 path (inside src/avx512)
+
+Taken automatically when W <= 14, the active inputs fit int16, and a safe
+int32 widening interval exists (from the actual max |input| and max weight);
+CELLSPLIT_NO_I16=1 disables it. Bit-identical to the int32 path (0
+mismatches in 256 calls; gates pass; the operator gate now adds small and
+int16-edge inputs so the path is exercised).
+
+i32 time / i16 time, G = 24, W = 14, inputs in [-1000, 1000):
+strip 1.03-1.07, line 1.08-1.11, nearest 1.15-1.29, joseph 1.10-1.32
+(1 and 48 threads, N = 1024 and 2048). perf (N = 512, 1 thread):
+instructions per voxel-angle barely change (joseph back 5.0 -> 3.3; strip
+forward 22.7 -> 23.5, packing costs more than it saves).
+
+Conclusion: the multiply-accumulate is not the cost; computing the weights
+and the indexing are. Narrow data types give 3-30%. Not ported to AVX2
+(vpmaddwd would gain less). The lever is the weight computation itself
+(per-angle polynomial "fast" family; symmetric-angle sharing).
