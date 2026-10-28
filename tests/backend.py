@@ -75,6 +75,16 @@ class Backend(object):
         _chk(self.nnz_rc(plan, n, nthreads), "nnz")
         return int(n[0])
 
+    def forward_masked(self, plan, x, vmask, dmask, nthreads=0):
+        y = np.zeros(plan.nrow, np.int64)
+        _chk(self.fwd_masked_rc(plan, x, vmask, dmask, y, nthreads), "forward_masked")
+        return y
+
+    def back_masked(self, plan, y, vmask, dmask, nthreads=0):
+        x = np.zeros(plan.nvox, np.int64)
+        _chk(self.back_masked_rc(plan, y, vmask, dmask, x, nthreads), "back_masked")
+        return x
+
     def sizes(self, plan, nthreads=0):
         out = np.zeros(5, np.int64)
         _chk(self.sizes_rc(plan, out, nthreads), "sizes")
@@ -180,6 +190,25 @@ class CBackend(Backend):
 
     def nnz_rc(self, plan, n, nthreads):
         return self.lib.cs_tomo2d_nnz(_P(plan.buf, ctypes.c_int64), _P(n, ctypes.c_int64), nthreads)
+
+    def _masked(self, name, plan, inp, vmask, dmask, out, nthreads):
+        f = getattr(self.lib, name, None)
+        if f is None:
+            raise CSError(CS_ERR_ARG, name + " (missing from this library)")
+        P = ctypes.POINTER
+        f.argtypes = [P(ctypes.c_int64), P(ctypes.c_int32), P(ctypes.c_uint8), P(ctypes.c_uint8),
+                      P(ctypes.c_int64), ctypes.c_int]
+        f.restype = ctypes.c_int
+        u8 = lambda m: None if m is None else np.ascontiguousarray(m, np.uint8)
+        vm, dm = u8(vmask), u8(dmask)
+        return f(_P(plan.buf, ctypes.c_int64), _P(np.ascontiguousarray(inp, np.int32), ctypes.c_int32),
+                 _P(vm, ctypes.c_uint8), _P(dm, ctypes.c_uint8), _P(out, ctypes.c_int64), nthreads)
+
+    def fwd_masked_rc(self, plan, x, vmask, dmask, y, nthreads):
+        return self._masked("cs_tomo2d_forward_masked", plan, x, vmask, dmask, y, nthreads)
+
+    def back_masked_rc(self, plan, y, vmask, dmask, x, nthreads):
+        return self._masked("cs_tomo2d_back_masked", plan, y, vmask, dmask, x, nthreads)
 
     def sizes_rc(self, plan, out, nthreads):
         f = getattr(self.lib, "cs_tomo2d_sizes", None)
@@ -292,6 +321,22 @@ class OracleBackend(Backend):
     def sizes_rc(self, plan, out, nthreads):
         out[:] = expected_sizes(sorted(plan.ent), plan.nrow, plan.W)
         return 0
+
+    def fwd_masked_rc(self, plan, x, vmask, dmask, y, nthreads):
+        vm = np.ones(plan.nvox, bool) if vmask is None else np.asarray(vmask) != 0
+        dm = np.ones(plan.nrow, bool) if dmask is None else np.asarray(dmask) != 0
+        x2 = np.where(vm, x, 0).astype(np.int32)
+        rc = self.forward_rc(plan, x2, y, nthreads)
+        y[~dm] = 0
+        return rc
+
+    def back_masked_rc(self, plan, y, vmask, dmask, x, nthreads):
+        vm = np.ones(plan.nvox, bool) if vmask is None else np.asarray(vmask) != 0
+        dm = np.ones(plan.nrow, bool) if dmask is None else np.asarray(dmask) != 0
+        y2 = np.where(dm, y, 0).astype(np.int32)
+        rc = self.back_rc(plan, y2, x, nthreads)
+        x[~vm] = 0
+        return rc
 
     def _fill(self, plan, ent, nptr, key, indptr, indices, data, nnz):
         if nnz < len(ent):

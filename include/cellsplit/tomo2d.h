@@ -89,6 +89,21 @@ int cs_tomo2d_forward(const int64_t *plan, const int32_t *x, int64_t *y, int nth
 /* x[n0 * n1] = A^T y, y[nrow] (masked-out voxels get 0). */
 int cs_tomo2d_back(const int64_t *plan, const int32_t *y, int64_t *x, int nthreads);
 
+/* Masked operators: one plan (the whole geometry), many masks per call (e.g.
+ * one grain and its sinogram in iterative EM). vmask[n0 * n1] (uint8, NULL =
+ * all) restricts the voxels further than the plan's mask (both must be
+ * nonzero); dmask[nrow] (uint8, NULL = all) selects the data rows.
+ *   forward: y[i] = dmask[i] ? sum over voxels v in both masks of A_iv x_v : 0
+ *   back:    x[v] = v in both masks ? sum over rows i with dmask[i] of A_iv y_i : 0
+ * Values outside the masks are ignored and not range-checked; the bounds of
+ * cs_tomo2d_bounds apply. Results equal the plain operators with the inputs
+ * and outputs outside the masks set to 0; implementations should skip the
+ * work outside the masks (e.g. the voxel mask's bounding box, unselected rows). */
+int cs_tomo2d_forward_masked(const int64_t *plan, const int32_t *x, const uint8_t *vmask,
+                             const uint8_t *dmask, int64_t *y, int nthreads);
+int cs_tomo2d_back_masked(const int64_t *plan, const int32_t *y, const uint8_t *vmask,
+                          const uint8_t *dmask, int64_t *x, int nthreads);
+
 /* Weight lost per voxel (CS_STRIP grid plans only; CS_ERR_ARG otherwise;
  * 0 for masked-out voxels): sum over angles of 2^W minus the voxel's strip
  * weight on the detector (grid plans; CS_ERR_ARG for frames plans). */
