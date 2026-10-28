@@ -173,7 +173,10 @@ each over 16 lanes, reading x and y from L1 windows in tile order. 48 cores
 issue those instructions faster than DRAM can deliver the matrix bytes. The
 matrix is also highly redundant (per angle the weights depend only on a
 voxel's offset within a bin; it compresses 10-100x), which is the structure
-recomputation exploits.
+recomputation exploits. Measured with perf (TUNING.md): the stored apply takes ~6
+instructions and 5.5-6 cycles per nonzero at IPC ~1, with 0.65-0.8 L2 misses
+per nonzero, mostly scattered input reads; tiling the voxel order halves the
+forward, which is still 2-3.5x slower than recomputing.
 
 So: iterative methods (EM) recompute every iteration. The matrix export
 (cs_tomo2d_csr/csc/sizes) stays, for export and for debugging: it lets anyone
