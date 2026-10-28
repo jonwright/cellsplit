@@ -43,3 +43,10 @@ check: all
 
 clean:
 	rm -rf build
+
+# powder: 1D powder integration matrices (not a tomo2d variant; not in VARIANTS)
+.PHONY: powder
+powder: build/libcellsplit_powder.so
+build/libcellsplit_powder.so: src/powder/powder1d.c include/cellsplit/powder1d.h
+	mkdir -p build
+	$(CC) $(CFLAGS) -fopenmp -shared -o $@ $< -lm
