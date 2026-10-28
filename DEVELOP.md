@@ -33,6 +33,11 @@ smallest input that shows it.
 6. `astra`: scaled to float, against ASTRA CPU at its float32 level
    (bounds in MATH.md 4b, measured, not tuned).
 
+Read the "backend:" line of every gate run: an environment variable that did
+not reach the process silently tests the default (scalar) library instead
+(it happened: a CUDA bug "passed" that way). Use `make check` /
+`make check-cuda`, which set the backend on the same command line.
+
 The C variants are compared with the oracle through a ctypes shim. The oracle
 is slow, so gates 1-2 use small problems; gates 3-4 compare variants to the
 scalar C at full size.

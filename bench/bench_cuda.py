@@ -39,6 +39,8 @@ def astra_cuda(N, reps):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--sizes", type=int, nargs="+", default=[512, 1024, 2048])
+    ap.add_argument("--W", type=int, default=24, help="weight bits (kind 4 needs <= 14)")
+    ap.add_argument("--kinds", type=int, nargs="+", default=[0, 1, 3, 4])
     ap.add_argument("--reps", type=int, default=5)
     ap.add_argument("--gates", default="pass")
     ap.add_argument("--out", default=os.path.join(HERE, "results.jsonl"))
@@ -48,14 +50,16 @@ def main():
     gh, rs, lines = bt.git_hash(), np.random.RandomState(0), []
     rec = lambda **k: dict(dict(variant="cuda", git=gh, flags="nvcc -O3 -arch=sm_89", backend=be.name,
                                 gates=a.gates, ncpu=os.cpu_count(), date=time.strftime("%Y-%m-%d %H:%M:%S"),
-                                threads=0, problem="grid"), **k)
+                                threads=0, problem="grid", W=a.W), **k)
     for N in a.sizes:
         for kind, kn in enumerate(KIND_NAMES):
-            if kn == "nearest":
+            if kind not in a.kinds or (kind == 4 and a.W > 14):
                 continue
-            p, desc = bt.make_plan(be, "grid", N, kind)
-            x = rs.randint(-1000, 1001, N * N).astype(np.int32)
-            y = rs.randint(-1000, 1001, p.nrow).astype(np.int32)
+            p, desc = bt.make_plan(be, "grid", N, kind) if a.W == 24 else (
+                be.plan_grid(N, N, None, np.linspace(0, math.pi, N, endpoint=False), N, 1.0, kind, 24, a.W),
+                "N=%d angles=%d det=%d width=1 grid W=%d" % (N, N, N, a.W))
+            x = rs.randint(-1000, 1000, N * N).astype(np.int32)
+            y = rs.randint(-1000, 1000, p.nrow).astype(np.int32)
             for d, f in (("forward", lambda: be.forward(p, x, 0)), ("back", lambda: be.back(p, y, 0))):
                 e2e, ker = [], []
                 for _ in range(a.reps):

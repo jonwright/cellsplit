@@ -415,3 +415,30 @@ Seconds, W = 14, inputs in [-1000, 1000):
 strip_fast is 1.9-2.6x faster than strip and within 1.7x (back) / 3x
 (fwd) of joseph, at 1.3-1.6e-4 of a voxel from exact strip. The forward is
 still limited by the equal-bin run reduction.
+
+## Round 12: fast family v2 on CUDA and AVX2
+
+AVX2 (src/avx2): 8 lanes, the forward run compress by a 256-entry vpermd
+table; gates pass locally and on hpc6. hpc6 (Zen 3), N = 1024, W = 14,
+seconds 1 thread / 32 threads, fwd and back: strip 4.70 / 0.162 and
+2.65 / 0.092; strip_fast 3.11 / 0.110 and 1.32 / 0.048; joseph 1.08 /
+0.041 and 0.88 / 0.032.
+
+CUDA (src/cuda): tables built by the CPU plan code, uploaded with the
+per-angle constants; back 4 voxels per thread (round-6 layout); forward one
+thread per bin, every voxel whose first bin k0 lies in [k - nb + 1, k]
+(the fast family can leave a 1-ulp residue in any of its nb bins, also
+outside the exact footprint; a first version walked only the exact
+footprint and dropped those: caught by the operator gate). Gates quick and
+full, racecheck, synccheck, memcheck clean. Kernel ms, L40S, W = 14:
+
+| N | strip fwd / back | joseph fwd / back | strip_fast fwd / back | ASTRA CUDA fwd / back |
+|---|---|---|---|---|
+| 512 | 1.4 / 1.2 | 0.3 / 0.3 | 1.6 / 0.5 | 0.6 / 0.6 |
+| 1024 | 8.5 / 6.4 | 1.8 / 2.1 | 10.5 / 2.9 | 1.7 / 1.8 |
+| 2048 | 63.9 / 43.0 | 13.4 / 14.6 | 80.3 / 19.5 | 8.8 / 9.2 |
+
+On the GPU the fast back is 2.2x faster than strip; the fast forward is
+1.25x slower (each (bin, voxel) pair re-evaluates the voxel's edges up to
+that bin because of the running max, over a wider voxel window). A cheaper
+exact forward is open.
