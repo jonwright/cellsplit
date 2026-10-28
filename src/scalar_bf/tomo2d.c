@@ -669,6 +669,51 @@ static int64_t csc_pass(const P *p, int64_t *indptr, int32_t *indices, uint32_t 
     return tot;
 }
 
+/* Sizes (see cellsplit/tomo2d.h): the CSR counting pass, runs counted per row. */
+int cs_tomo2d_sizes(const int64_t *plan, int64_t *sizes, int nthreads)
+{
+    P p;
+    Fr f;
+    int a, r, c;
+    int64_t v, k, k0, k1, i, nnz = 0, nruns = 0, nrow, ptr, *prev, *run;
+    int err = load(plan, &p);
+    (void)nthreads;
+    if (err) return err;
+    if (sizes == NULL) return CS_ERR_ARG;
+    nrow = p.nrow;
+    prev = (int64_t *)malloc(2 * (size_t)nrow * sizeof(int64_t));
+    if (prev == NULL) return CS_ERR_SPACE;
+    run = prev + nrow;
+    for (i = 0; i < nrow; i++) { prev[i] = -2; run[i] = 0; }
+    for (a = 0; a < p.nangle; a++) {
+        getfr(&p, a, &f);
+        for (r = 0; r < p.n0; r++) {
+            int64_t t = (int64_t)(-(p.n1 - 1)) * f.Cq + (int64_t)((p.n0 - 1) - 2 * r) * f.Sq;
+            for (c = 0; c < p.n1; c++, t += 2 * f.Cq) {
+                v = (int64_t)r * p.n1 + c;
+                if (!p.mask[v]) continue;
+                krange(&p, &f, t, &k0, &k1);
+                for (k = k0; k < k1; k++) {
+                    int64_t row = (int64_t)a * p.ndet + k;
+                    if (weight(&p, &f, t, k) == 0) continue;
+                    nnz++;
+                    if (prev[row] + 1 == v && run[row] < 65535) run[row]++;
+                    else { nruns++; run[row] = 1; }
+                    prev[row] = v;
+                }
+            }
+        }
+    }
+    free(prev);
+    ptr = 8 * (nrow + 1);
+    sizes[0] = nnz;
+    sizes[1] = nruns;
+    sizes[2] = 8 * nnz + ptr;
+    sizes[3] = p.W <= 15 ? 6 * nnz + ptr : -1;
+    sizes[4] = p.W <= 15 ? 2 * nnz + 6 * nruns + ptr : -1;
+    return 0;
+}
+
 int cs_tomo2d_nnz(const int64_t *plan, int64_t *nnz, int nthreads)
 {
     P p;
