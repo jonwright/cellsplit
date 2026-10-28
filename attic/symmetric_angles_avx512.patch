@@ -1,0 +1,574 @@
+diff --git a/src/avx512/tomo2d.c b/src/avx512/tomo2d.c
+index 348a3b9..0731c4e 100644
+--- a/src/avx512/tomo2d.c
++++ b/src/avx512/tomo2d.c
+@@ -207,6 +207,79 @@ static int fits32(const P *p, int64_t rm)
+ 
+ static int nthr(int nthreads) { return nthreads > 0 ? nthreads : omp_get_max_threads(); }
+ 
++/* ---- symmetry classes. Angles whose (|Cq|, |Sq|) agree up to a swap have the same footprint, and the weight
++ * of voxel (X2, Y2) at one equals the weight of the voxel g(X2, Y2) at the other, to the same bin, because
++ * g keeps t = X2 Cq + Y2 Sq. g: (X2, Y2) -> (sc X2, ss Y2), or (sc Y2, ss X2) when swapped. Needs a square
++ * volume, a grid plan (same E0), all voxels active. Type = swap * 4 + (sc < 0) * 2 + (ss < 0) relative to
++ * the rep. A class never holds two angles of one type. CELLSPLIT_NO_SYM=1 disables. ---- */
++#define SYM_MAXM 8
++typedef struct { int rep, nm, tymask, ang[SYM_MAXM]; uint8_t ty[SYM_MAXM]; } CL;
++typedef struct { int64_t a, b; int idx; } SK;
++
++static int sk_cmp(const void *x, const void *y)
++{
++    const SK *p = (const SK *)x, *q = (const SK *)y;
++    if (p->a != q->a) return p->a < q->a ? -1 : 1;
++    if (p->b != q->b) return p->b < q->b ? -1 : 1;
++    return p->idx < q->idx ? -1 : (p->idx > q->idx);
++}
++
++static int sym_type(const int64_t *sr, const int64_t *sm)
++{
++    int64_t Cr = sr[F_CQ], Sr = sr[F_SQ], Cm = sm[F_CQ], Sm = sm[F_SQ];
++    int swap = !(llabs(Cm) == llabs(Cr) && llabs(Sm) == llabs(Sr));
++    int64_t P_ = swap ? Sr : Cr, Q = swap ? Cr : Sr;
++    int sc = P_ != 0 && ((Cm < 0) != (P_ < 0)), ss = Q != 0 && ((Sm < 0) != (Q < 0));
++    return swap * 4 + sc * 2 + ss;
++}
++
++static void sym_map(int ty, int64_t X2, int64_t Y2, int64_t *Xp, int64_t *Yp)
++{
++    int64_t sc = (ty & 2) ? -1 : 1, ss = (ty & 1) ? -1 : 1;
++    if (ty & 4) { *Xp = sc * Y2; *Yp = ss * X2; } else { *Xp = sc * X2; *Yp = ss * Y2; }
++}
++
++/* 1 and *cl, *ncl set if symmetry applies (caller frees *cl) */
++static int sym_classes(const P *p, const int64_t *plan, CL **cl, int *ncl)
++{
++    const int64_t *fr = plan + plan[H_OFFF];
++    const char *e = getenv("CELLSPLIT_NO_SYM");
++    SK *sk;
++    CL *c;
++    int a, g0, n = 0;
++    size_t v;
++    *cl = NULL; *ncl = 0;
++    if ((e != NULL && e[0] == '1') || !p->grid || p->n0 != p->n1 || p->nangle < 2) return 0;
++    for (v = 0; v < (size_t)p->n0 * p->n1; v++) if (!p->mask[v]) return 0;
++    sk = (SK *)malloc(sizeof(SK) * p->nangle);
++    c = (CL *)malloc(sizeof(CL) * p->nangle);
++    if (sk == NULL || c == NULL) { free(sk); free(c); return 0; }
++    for (a = 0; a < p->nangle; a++) {
++        int64_t x = llabs(fr[(size_t)FSLOT * a + F_CQ]), y = llabs(fr[(size_t)FSLOT * a + F_SQ]);
++        sk[a].a = x < y ? x : y; sk[a].b = x < y ? y : x; sk[a].idx = a;
++    }
++    qsort(sk, p->nangle, sizeof(SK), sk_cmp);
++    for (g0 = 0; g0 < p->nangle;) {
++        int g1 = g0, c0 = n, i;
++        while (g1 < p->nangle && sk[g1].a == sk[g0].a && sk[g1].b == sk[g0].b) g1++;
++        for (i = g0; i < g1; i++) {
++            int j, ty;
++            for (j = c0; j < n; j++) {
++                ty = sym_type(fr + (size_t)FSLOT * c[j].rep, fr + (size_t)FSLOT * sk[i].idx);
++                if (!(c[j].tymask & (1 << ty))) break;
++            }
++            if (j == n) { c[n].rep = sk[i].idx; c[n].nm = 0; c[n].tymask = 0; n++; }
++            ty = sym_type(fr + (size_t)FSLOT * c[j].rep, fr + (size_t)FSLOT * sk[i].idx);
++            c[j].ang[c[j].nm] = sk[i].idx; c[j].ty[c[j].nm++] = (uint8_t)ty; c[j].tymask |= 1 << ty;
++        }
++        g0 = g1;
++    }
++    free(sk);
++    if (4 * n > 3 * p->nangle) { free(c); return 0; }   /* too few shared angles to pay */
++    *cl = c; *ncl = n;
++    return 1;
++}
++
+ /* ================= back ================= */
+ typedef struct {
+     int n0, n1, ndet, nangle, kind, nb_bins, al, W, K;
+@@ -220,13 +293,18 @@ typedef struct {
+ } BK;
+ 
+ /* NB bins per voxel-angle (1 NEAREST, 2 JOSEPH, 2-4 STRIP / LINE) or 0 if the fast path does not apply */
+-static void bias_range(const int64_t *s, int al, int64_t *lo, int64_t *hi)
++static void bias_range_t(const int64_t *s, int al, int tw, int th, int64_t *lo, int64_t *hi)
+ {
+-    int64_t c = 2 * al * s[F_CQ] * (TCW - 1), t = -2 * al * s[F_SQ] * (TRH - 1);
++    int64_t c = 2 * al * s[F_CQ] * (tw - 1), t = -2 * al * s[F_SQ] * (th - 1);
+     *lo = (c < 0 ? c : 0) + (t < 0 ? t : 0);
+     *hi = (c > 0 ? c : 0) + (t > 0 ? t : 0);
+ }
+ 
++static void bias_range(const int64_t *s, int al, int64_t *lo, int64_t *hi)
++{
++    bias_range_t(s, al, TCW, TRH, lo, hi);
++}
++
+ static int back_ok(const P *p, const int64_t *plan, BK *b)
+ {
+     const int64_t *fr = plan + plan[H_OFFF];
+@@ -434,6 +512,211 @@ static void back_tile(const BK *b, const P *p, int tr, int tc)
+     }
+ }
+ 
++/* ---- symmetric back: rep voxels in 16 x 16 blocks of a grid padded to a multiple of 16 (centred, so the
++ * padding is symmetric), one task = a D4 orbit of blocks (it owns all their outputs). Per class rep the
++ * weights are computed once; every member adds w * its own y row into the accumulator of its type, which
++ * holds contributions to the voxel g(v); the accumulators are scattered to x at the end of the block. ---- */
++#define SB 16
++
++AI void bchunk_s(const BK *b, int kind, int NB, int sm, int win, int dec, int i16, const WC *c, V fr, V kbv,
++                 const int32_t *const *yr, const uint8_t *ty, int nm, V (*AE)[SB], V (*AO)[SB], V (*A3)[SB], int dy)
++{
++    V q, rem, k, idx = vzero(), w[4], pw0 = vzero(), pw1 = vzero();
++    int km = 0, i, j, nw = kind == CS_NEAREST ? 1 : (kind == CS_JOSEPH ? 2 : NB);
++    if (b->us >= 0) {
++        q = _mm512_srl_epi32(fr, _mm_cvtsi32_si128(b->us));
++        rem = _mm512_and_si512(fr, set1((int32_t)b->mask32));
++    } else {
++        V rc = set1((int32_t)b->recip32), Uv = set1((int32_t)b->U32);
++        V e = _mm512_mul_epu32(fr, rc), o = _mm512_mul_epu32(_mm512_srli_epi64(fr, 32), rc);
++        __mmask16 m;
++        q = _mm512_mask_blend_epi32(0xAAAA, _mm512_srli_epi64(e, 32), o);
++        rem = _mm512_sub_epi32(fr, _mm512_mullo_epi32(q, Uv));
++        m = _mm512_cmpge_epu32_mask(rem, Uv);
++        rem = _mm512_mask_sub_epi32(rem, m, rem, Uv);
++        q = _mm512_mask_add_epi32(q, m, q, set1(1));
++    }
++    k = _mm512_add_epi32(kbv, q);
++    k = _mm512_min_epi32(_mm512_max_epi32(k, set1(-BP)), set1(b->ndet));
++    if (win) {
++        km = dec ? _mm512_cvtsi512_si32(_mm512_permutexvar_epi32(set1(15), k)) : _mm512_cvtsi512_si32(k);
++        idx = _mm512_sub_epi32(k, set1(km));
++    }
++    if (kind == CS_NEAREST) w[0] = c->one;
++    else if (kind == CS_JOSEPH) {
++        V d0 = _mm512_sub_epi32(_mm512_sub_epi32(set1((int32_t)b->U32), c->mx2), rem);
++        w[0] = jw_v(d0, c); w[1] = jw_v(_mm512_add_epi32(d0, set1((int32_t)b->U32)), c);
++    } else {
++        V u = _mm512_sub_epi32(_mm512_sub_epi32(vzero(), c->R), rem);
++        if (kind == CS_STRIP) {
++            V prev = phi_v(u, c, sm);
++            for (j = 0; j < NB; j++) {
++                V cur;
++                u = _mm512_add_epi32(u, c->DW);
++                cur = phi_v(u, c, sm);
++                w[j] = _mm512_sub_epi32(cur, prev);
++                prev = cur;
++            }
++        } else {
++            for (j = 0; j < NB; j++) { w[j] = wgt_v(CS_LINE, u, c, sm); u = _mm512_add_epi32(u, c->DW); }
++        }
++    }
++    if (i16) {
++        pw0 = kind == CS_NEAREST ? c->one : pk2(w[0], w[1]);
++        if (kind != CS_NEAREST && kind != CS_JOSEPH && NB > 2) pw1 = pk2(w[2], NB > 3 ? w[3] : vzero());
++    }
++    for (i = 0; i < nm; i++) {
++        const int32_t *yrow = yr[i];
++        V w0 = vzero(), w1 = vzero();
++        int t = ty[i];
++        if (win) {
++            w0 = _mm512_loadu_si512((const void *)(yrow + km));
++            w1 = _mm512_loadu_si512((const void *)(yrow + km + 16));
++        }
++#define YF(j) (win ? _mm512_permutex2var_epi32(w0, _mm512_add_epi32(idx, set1(j)), w1) \
++                   : _mm512_i32gather_epi32(_mm512_add_epi32(k, set1(j)), (const void *)yrow, 4))
++        if (i16) {
++            A3[t][dy] = _mm512_dpwssd_epi32(A3[t][dy], pw0, YF(0));
++            if (kind != CS_NEAREST && kind != CS_JOSEPH && NB > 2) A3[t][dy] = _mm512_dpwssd_epi32(A3[t][dy], pw1, YF(2));
++        } else {
++            for (j = 0; j < nw; j++) macc(w[j], YF(j), &AE[t][dy], &AO[t][dy]);
++        }
++#undef YF
++    }
++}
++
++AI void back_sym_blk(const BK *b, const P *p, const CL *cl, int ncl, int kind, int NB, int Vs, int o, int rbv, int cbv)
++{
++    V AE[8][SB], AO[8][SB], A3[8][SB];
++    int cnt = 0, used = 0, a0, j, i, t, dy;
++    uint32_t fbs[AC];
++    int32_t kbs[AC];
++    const int al = kind == CS_JOSEPH ? 2 : 1;
++    for (t = 0; t < 8; t++) for (i = 0; i < SB; i++) AE[t][i] = AO[t][i] = A3[t][i] = vzero();
++    for (a0 = 0; a0 < ncl; a0 += AC) {
++        int na = ncl - a0 < AC ? ncl - a0 : AC;
++        for (j = 0; j < na; j++) {
++            const int64_t *s = b->fr + (size_t)FSLOT * cl[a0 + j].rep;
++            int64_t R = kind == CS_JOSEPH ? s[F_MX] : s[F_R], E0 = s[F_E0];
++            int64_t Tb = (int64_t)(2 * cbv - (Vs - 1)) * s[F_CQ] + (int64_t)((Vs - 1) - 2 * rbv) * s[F_SQ];
++            int64_t be = kind == CS_JOSEPH ? 2 * E0 + b->DW + 2 * R : (kind == CS_NEAREST ? E0 : E0 + R);
++            int64_t P_ = al * Tb - be, kq, fb, lo, hi, nbA;
++            bias_range_t(s, al, SB, SB, &lo, &hi);
++            nbA = (-lo + b->U - 1) / b->U;
++            if (b->us >= 0) { kq = P_ >> b->us; fb = P_ & (b->U - 1); }
++            else { kq = floordiv(P_, b->U); fb = P_ - kq * b->U; }
++            fbs[j] = (uint32_t)(fb + nbA * b->U);
++            kbs[j] = (int32_t)(kq - nbA + (kind == CS_JOSEPH ? 1 : 0));
++        }
++        for (j = 0; j < na; j++) {
++            const CL *q = cl + a0 + j;
++            const int64_t *s = b->fr + (size_t)FSLOT * q->rep;
++            const int32_t *yrows[SYM_MAXM];
++            int32_t al2C = (int32_t)(2 * al * s[F_CQ]), al2S = (int32_t)(2 * al * s[F_SQ]);
++            int win = b->usewin && (15 * (int64_t)(al2C < 0 ? -al2C : al2C)) / b->U + NB <= 31;
++            int dec = al2C < 0;
++            V lane = _mm512_mullo_epi32(_mm512_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15), set1(al2C));
++            V kbv = set1(kbs[j]);
++            WC c;
++            for (i = 0; i < q->nm; i++) yrows[i] = b->yp + (size_t)q->ang[i] * b->ystride + BP;
++            used |= q->tymask;
++            wc_make(&c, p, s);
++#define BR(SM, WIN, I16) for (dy = 0; dy < SB; dy++) \
++                bchunk_s(b, kind, NB, SM, WIN, dec, I16, &c, _mm512_add_epi32(set1((int32_t)fbs[j] - dy * al2S), lane), kbv, \
++                         yrows, q->ty, q->nm, AE, AO, A3, dy)
++            if (b->wint) {
++                if (c.sm) { if (win) { BR(1, 1, 1); } else { BR(1, 0, 1); } }
++                else { if (win) { BR(0, 1, 1); } else { BR(0, 0, 1); } }
++                if (++cnt == b->wint) {
++                    for (t = 0; t < 8; t++) if (used & (1 << t)) for (i = 0; i < SB; i++) widen(&A3[t][i], &AE[t][i], &AO[t][i]);
++                    cnt = 0;
++                }
++            } else if (c.sm) {
++                if (win) { BR(1, 1, 0); } else { BR(1, 0, 0); }
++            } else {
++                if (win) { BR(0, 1, 0); } else { BR(0, 0, 0); }
++            }
++#undef BR
++        }
++    }
++    for (t = 0; t < 8; t++) {
++        if (!(used & (1 << t))) continue;
++        for (dy = 0; dy < SB; dy++) {
++            int64_t tmp[16];
++            int64_t Y2 = (Vs - 1) - 2 * (int64_t)(rbv + dy);
++            if (b->wint) widen(&A3[t][dy], &AE[t][dy], &AO[t][dy]);
++            store_acc(AE[t][dy], AO[t][dy], tmp, 16);
++            for (i = 0; i < 16; i++) {
++                int64_t X2 = 2 * (int64_t)(cbv + i) - (Vs - 1), Xp, Yp;
++                int r, cc;
++                sym_map(t, X2, Y2, &Xp, &Yp);
++                cc = (int)((Xp + (Vs - 1)) / 2) - o; r = (int)(((Vs - 1) - Yp) / 2) - o;
++                if (r >= 0 && r < b->n0 && cc >= 0 && cc < b->n1) b->x[(size_t)r * b->n1 + cc] += tmp[i];
++            }
++        }
++    }
++}
++
++static void back_sym_blk_d(const BK *b, const P *p, const CL *cl, int ncl, int Vs, int o, int rbv, int cbv)
++{
++    switch (b->kind) {
++    case CS_NEAREST: back_sym_blk(b, p, cl, ncl, CS_NEAREST, 1, Vs, o, rbv, cbv); break;
++    case CS_JOSEPH: back_sym_blk(b, p, cl, ncl, CS_JOSEPH, 2, Vs, o, rbv, cbv); break;
++    case CS_STRIP:
++        if (b->nb_bins == 2) back_sym_blk(b, p, cl, ncl, CS_STRIP, 2, Vs, o, rbv, cbv);
++        else if (b->nb_bins == 3) back_sym_blk(b, p, cl, ncl, CS_STRIP, 3, Vs, o, rbv, cbv);
++        else back_sym_blk(b, p, cl, ncl, CS_STRIP, 4, Vs, o, rbv, cbv);
++        break;
++    default:
++        if (b->nb_bins == 2) back_sym_blk(b, p, cl, ncl, CS_LINE, 2, Vs, o, rbv, cbv);
++        else if (b->nb_bins == 3) back_sym_blk(b, p, cl, ncl, CS_LINE, 3, Vs, o, rbv, cbv);
++        else back_sym_blk(b, p, cl, ncl, CS_LINE, 4, Vs, o, rbv, cbv);
++    }
++}
++
++/* the 16 x 16 position bias of the sym blocks must also fit 32 bits */
++static int back_sym_ok(const BK *b, const P *p)
++{
++    int a;
++    for (a = 0; a < p->nangle; a++) {
++        int64_t lo, hi;
++        bias_range_t(b->fr + (size_t)FSLOT * a, b->al, SB, SB, &lo, &hi);
++        if (((-lo + b->U - 1) / b->U + 1) * b->U + hi + b->U >= ((int64_t)1 << 32) || (-lo / b->U) >= ((int64_t)1 << 28)) return 0;
++    }
++    return 1;
++}
++
++static void back_sym(const BK *b, const P *p, const CL *cl, int ncl, int nt)
++{
++    int nbk = (p->n0 + SB - 1) / SB, Vs = nbk * SB, o = (Vs - p->n0) / 2, t;
++    #pragma omp parallel for num_threads(nt) schedule(dynamic, 1)
++    for (t = 0; t < nbk * nbk; t++) {
++        int I = t / nbk, J = t % nbk, im[8][2], n = 0, i, j, canon = 1;
++        int ii[2] = {I, nbk - 1 - I}, jj[2] = {J, nbk - 1 - J};
++        for (i = 0; i < 2; i++) for (j = 0; j < 2; j++) {
++            im[n][0] = ii[i]; im[n][1] = jj[j]; n++;
++            im[n][0] = jj[j]; im[n][1] = ii[i]; n++;
++        }
++        for (i = 0; i < 8; i++) if (im[i][0] * nbk + im[i][1] < t) canon = 0;
++        if (!canon) continue;
++        for (i = 0; i < 8; i++) {   /* distinct blocks of the orbit */
++            int dup = 0;
++            for (j = 0; j < i; j++) if (im[j][0] == im[i][0] && im[j][1] == im[i][1]) dup = 1;
++            if (dup) { im[i][0] = -1; continue; }
++        }
++        for (i = 0; i < 8; i++) {   /* the owner clears its outputs */
++            int r, rb, cb;
++            if (im[i][0] < 0) continue;
++            rb = im[i][0] * SB - o; cb = im[i][1] * SB - o;
++            for (r = rb < 0 ? 0 : rb; r < rb + SB && r < p->n0; r++) {
++                int c0 = cb < 0 ? 0 : cb, c1 = cb + SB < p->n1 ? cb + SB : p->n1;
++                if (c1 > c0) memset(b->x + (size_t)r * p->n1 + c0, 0, sizeof(int64_t) * (c1 - c0));
++            }
++        }
++        for (i = 0; i < 8; i++) if (im[i][0] >= 0) back_sym_blk_d(b, p, cl, ncl, Vs, o, im[i][0] * SB, im[i][1] * SB);
++    }
++}
++
+ int cs_tomo2d_back(const int64_t *plan, const int32_t *y, int64_t *x, int nthreads)
+ {
+     P p;
+@@ -478,6 +761,15 @@ int cs_tomo2d_back(const int64_t *plan, const int32_t *y, int64_t *x, int nthrea
+         }
+     }
+     b.yp = yp;
++    {
++        CL *cl;
++        int ncl;
++        if ((p.n0 & 1) == 0 && back_sym_ok(&b, &p) && sym_classes(&p, plan, &cl, &ncl)) {
++            back_sym(&b, &p, cl, ncl, nt);
++            free(cl); free(yp);
++            return 0;
++        }
++    }
+     ntr = (p.n0 + TRH - 1) / TRH; ntc = (p.n1 + TCW - 1) / TCW;
+     #pragma omp parallel for num_threads(nt) schedule(dynamic, 1)
+     for (t = 0; t < ntr * ntc; t++) back_tile(&b, &p, t / ntc, t % ntc);
+@@ -671,6 +963,222 @@ static void fwd_angle(const FW *f, const P *p, int a)
+     else { FWK(CS_NEAREST) }
+ }
+ 
++/* ---- symmetric forward: one task per class, weights of the rep computed once per (bin vector, line); every
++ * member reads x at the mapped voxels g(v): the same x line (xm) or its transpose (xT), the line index
++ * mirrored or not, the index along the line mirrored (address and direction flipped) or not ---- */
++typedef struct { const int32_t *xb; int xs, lflip, flip; } FM;
++
++#ifndef FLB
++#define FLB 256
++#endif
++/* lines per block: nm x FLB x 128 B of x stay in L2 over the bin vectors */
++
++AI void fwd_store(V e, V o, int64_t *dst, int n, int add)
++{
++    int64_t tmp[16];
++    int i;
++    store_acc(e, o, tmp, n);
++    if (add) for (i = 0; i < n; i++) dst[i] += tmp[i];
++    else for (i = 0; i < n; i++) dst[i] = tmp[i];
++}
++
++static void fwd_members(const FW *f, const CL *q, int rows, FM *mem)
++{
++    int i;
++    for (i = 0; i < q->nm; i++) {
++        int ty = q->ty[i], swap = (ty & 4) != 0, scn = (ty & 2) != 0, ssn = (ty & 1) != 0, useT = rows == swap;
++        /* rows: lines are xm rows (swap: xT columns); columns: the reverse */
++        mem[i].xb = (useT ? f->xT : f->xm) + FP; mem[i].xs = useT ? f->xs1 : f->xs0;
++        if (rows) { mem[i].lflip = swap ? !scn : ssn; mem[i].flip = swap ? !ssn : scn; }
++        else { mem[i].lflip = swap ? !ssn : scn; mem[i].flip = swap ? !scn : ssn; }
++    }
++}
++
++AI void fwd_joseph_class(const FW *f, const P *p, const WC *c, const CL *q, int win, int i16)
++{
++    const int64_t *s = f->fr + (size_t)FSLOT * q->rep;
++    int64_t Cq = s[F_CQ], Sq = s[F_SQ], E0 = s[F_E0], DW = f->DW, A, T0;
++    int rows = llabs(Cq) >= llabs(Sq), mir, sg, nc, kc, l, l0, l1, lb, le, i, m;
++    int32_t A2, d, S2, step;
++    FM mem[SYM_MAXM];
++    A = rows ? llabs(Cq) : llabs(Sq);
++    A2 = (int32_t)(2 * A); S2 = 2 * A2;
++    nc = rows ? f->n1 : f->n0;
++    l0 = rows ? f->r0 : f->c0; l1 = rows ? f->r1 : f->c1;
++    mir = rows ? (Cq < 0) : (Sq > 0); sg = mir ? -1 : 1;
++    if (rows) { T0 = (int64_t)(f->n0 - 1) * Sq - (int64_t)(f->n1 - 1) * A; d = (int32_t)(-2 * Sq); }
++    else { T0 = -(int64_t)(f->n1 - 1) * Cq - (int64_t)(f->n0 - 1) * A; d = (int32_t)(2 * Cq); }
++    T0 += (int64_t)l0 * d;
++    step = -2 * d;
++    fwd_members(f, q, rows, mem);
++    for (lb = l0; lb <= l1; lb += FLB)
++    for (kc = 0; kc < f->ndet; kc += 16) {
++        int32_t remA[16] __attribute__((aligned(64))), cA[16] __attribute__((aligned(64)));
++        V rem, cv, ae[SYM_MAXM], ao[SYM_MAXM], a3[SYM_MAXM], S2v = set1(S2), stv = set1(step);
++        int n = f->ndet - kc < 16 ? f->ndet - kc : 16, cnt = 0;
++        int64_t Tb = T0 + (int64_t)(lb - l0) * d;
++        le = lb + FLB - 1 < l1 ? lb + FLB - 1 : l1;
++        for (m = 0; m < SYM_MAXM; m++) ae[m] = ao[m] = a3[m] = vzero();
++        for (i = 0; i < 16; i++) {
++            int64_t e0 = E0 + (int64_t)(kc + i) * DW, V0 = 2 * e0 + DW - 2 * Tb, cq = floordiv(V0, S2);
++            remA[i] = (int32_t)(V0 - S2 * cq); cA[i] = (int32_t)cq;
++        }
++        rem = _mm512_load_si512((const void *)remA); cv = _mm512_load_si512((const void *)cA);
++        for (l = lb; l <= le; l++) {
++            V cc = _mm512_min_epi32(_mm512_max_epi32(cv, set1(-2)), set1(nc));
++            V A0 = _mm512_add_epi32(set1(mir ? nc - 1 : 0), sg > 0 ? cc : _mm512_sub_epi32(vzero(), cc));
++            V h0, h1;
++            if (c->smj) {
++                h0 = mulc_shr(_mm512_sub_epi32(S2v, rem), c->RJl, vzero(), 1, c->shK1);
++                h1 = mulc_shr(rem, c->RJl, vzero(), 1, c->shK1);
++            } else {
++                h0 = mulc_shr(_mm512_sub_epi32(S2v, rem), c->RJl, c->RJh, 0, c->shK1);
++                h1 = mulc_shr(rem, c->RJl, c->RJh, 0, c->shK1);
++            }
++            for (m = 0; m < q->nm; m++) {
++                const FM *fm = &mem[m];
++                int sgm = fm->flip ? -sg : sg, lm = fm->lflip ? nc - 1 - l : l;
++                const int32_t *xl = fm->xb + (size_t)lm * fm->xs;
++                V Am = fm->flip ? _mm512_sub_epi32(set1(nc - 1), A0) : A0;
++                V idx = vzero(), w0 = vzero(), w1 = vzero(), wa, wb = vzero();
++                if (win) {
++                    int base = sgm > 0 ? _mm512_cvtsi512_si32(Am)
++                                       : _mm512_cvtsi512_si32(_mm512_permutexvar_epi32(set1(15), Am)) - 1;
++                    idx = _mm512_sub_epi32(Am, set1(base));
++                    w0 = _mm512_loadu_si512((const void *)(xl + base));
++                    w1 = _mm512_loadu_si512((const void *)(xl + base + 16));
++                    if (i16) wa = XF(1, Am, sgm > 0 ? 0 : -1); else { wa = XF(1, Am, 0); wb = XF(1, Am, sgm); }
++                } else {
++                    if (i16) wa = XF(0, Am, sgm > 0 ? 0 : -1); else { wa = XF(0, Am, 0); wb = XF(0, Am, sgm); }
++                }
++                if (i16) a3[m] = _mm512_dpwssd_epi32(a3[m], sgm > 0 ? pk2(h0, h1) : pk2(h1, h0), wa);
++                else { macc(h0, wa, &ae[m], &ao[m]); macc(h1, wb, &ae[m], &ao[m]); }
++            }
++            if (i16 && ++cnt == f->wint) { for (m = 0; m < q->nm; m++) widen(&a3[m], &ae[m], &ao[m]); cnt = 0; }
++            rem = _mm512_add_epi32(rem, stv);
++            {
++                __mmask16 m1 = _mm512_cmplt_epi32_mask(rem, vzero()), m2;
++                rem = _mm512_mask_add_epi32(rem, m1, rem, S2v); cv = _mm512_mask_sub_epi32(cv, m1, cv, set1(1));
++                m2 = _mm512_cmpge_epi32_mask(rem, S2v);
++                rem = _mm512_mask_sub_epi32(rem, m2, rem, S2v); cv = _mm512_mask_add_epi32(cv, m2, cv, set1(1));
++            }
++        }
++        for (m = 0; m < q->nm; m++) {
++            if (i16) widen(&a3[m], &ae[m], &ao[m]);
++            fwd_store(ae[m], ao[m], f->y + (size_t)q->ang[m] * f->ndet + kc, n, lb > l0);
++        }
++    }
++    (void)p;
++}
++
++AI void fwd_win_class(const FW *f, const P *p, const WC *c, int kind, const CL *q, int nv, int sm, int win, int i16)
++{
++    const int64_t *s = f->fr + (size_t)FSLOT * q->rep;
++    int64_t Cq = s[F_CQ], Sq = s[F_SQ], E0 = s[F_E0], DW = f->DW, A, T0;
++    int32_t Rw = kind == CS_NEAREST ? 0 : (int32_t)s[F_R];
++    int rows = llabs(Cq) >= llabs(Sq), mir, sg, nc, kc, l, l0, l1, lb, le, i, j, m;
++    int32_t A2, d;
++    FM mem[SYM_MAXM];
++    A = rows ? llabs(Cq) : llabs(Sq);
++    A2 = (int32_t)(2 * A);
++    nc = rows ? f->n1 : f->n0;
++    l0 = rows ? f->r0 : f->c0; l1 = rows ? f->r1 : f->c1;
++    mir = rows ? (Cq < 0) : (Sq > 0); sg = mir ? -1 : 1;
++    if (rows) { T0 = (int64_t)(f->n0 - 1) * Sq - (int64_t)(f->n1 - 1) * A; d = (int32_t)(-2 * Sq); }
++    else { T0 = -(int64_t)(f->n1 - 1) * Cq - (int64_t)(f->n0 - 1) * A; d = (int32_t)(2 * Cq); }
++    T0 += (int64_t)l0 * d;
++    fwd_members(f, q, rows, mem);
++    for (lb = l0; lb <= l1; lb += FLB)
++    for (kc = 0; kc < f->ndet; kc += 16) {
++        int32_t relA[16] __attribute__((aligned(64))), cA[16] __attribute__((aligned(64)));
++        V rel, cu, ae[SYM_MAXM], ao[SYM_MAXM], a3[SYM_MAXM], A2v = set1(A2), dv = set1(d);
++        int n = f->ndet - kc < 16 ? f->ndet - kc : 16, cnt = 0;
++        int64_t Tb = T0 + (int64_t)(lb - l0) * d;
++        le = lb + FLB - 1 < l1 ? lb + FLB - 1 : l1;
++        for (m = 0; m < SYM_MAXM; m++) ae[m] = ao[m] = a3[m] = vzero();
++        for (i = 0; i < 16; i++) {
++            int64_t lo = E0 + (int64_t)(kc + i) * DW - Rw, c0l = -floordiv(Tb - lo, A2);
++            relA[i] = (int32_t)(Tb + A2 * c0l - lo); cA[i] = (int32_t)c0l;
++        }
++        rel = _mm512_load_si512((const void *)relA); cu = _mm512_load_si512((const void *)cA);
++        for (l = lb; l <= le; l++) {
++            V cs = _mm512_min_epi32(_mm512_max_epi32(cu, set1(-nv)), set1(nc));
++            V A0 = _mm512_add_epi32(set1(mir ? nc - 1 : 0), sg > 0 ? cs : _mm512_sub_epi32(vzero(), cs));
++            V u0 = _mm512_sub_epi32(set1(Rw), rel), wj[NVMAX + 1];
++            for (j = 0; j < nv; j++) { wj[j] = wgt_v(kind, u0, c, sm); u0 = _mm512_sub_epi32(u0, A2v); }
++            for (m = 0; m < q->nm; m++) {
++                const FM *fm = &mem[m];
++                int sgm = fm->flip ? -sg : sg, lm = fm->lflip ? nc - 1 - l : l;
++                const int32_t *xl = fm->xb + (size_t)lm * fm->xs;
++                V Am = fm->flip ? _mm512_sub_epi32(set1(nc - 1), A0) : A0;
++                V idx = vzero(), w0 = vzero(), w1 = vzero();
++                if (win) {
++                    int base = sgm > 0 ? _mm512_cvtsi512_si32(Am)
++                                       : _mm512_cvtsi512_si32(_mm512_permutexvar_epi32(set1(15), Am)) - (nv - 1);
++                    idx = _mm512_sub_epi32(Am, set1(base));
++                    w0 = _mm512_loadu_si512((const void *)(xl + base));
++                    w1 = _mm512_loadu_si512((const void *)(xl + base + 16));
++                }
++                if (i16) {
++                    for (j = 0; j < nv; j += 2) {
++                        V h = j + 1 < nv ? wj[j + 1] : vzero(), xv, wp;
++                        int off = sgm > 0 ? j : (j + 1 < nv ? -(j + 1) : -j);
++                        xv = win ? _mm512_permutex2var_epi32(w0, _mm512_add_epi32(idx, set1(off)), w1)
++                                 : _mm512_i32gather_epi32(_mm512_add_epi32(Am, set1(off)), (const void *)xl, 4);
++                        wp = sgm > 0 ? pk2(wj[j], h) : (j + 1 < nv ? pk2(h, wj[j]) : pk2(wj[j], h));
++                        a3[m] = _mm512_dpwssd_epi32(a3[m], wp, xv);
++                    }
++                } else
++                for (j = 0; j < nv; j++) {
++                    V xv = win ? _mm512_permutex2var_epi32(w0, _mm512_add_epi32(idx, set1(sgm * j)), w1)
++                               : _mm512_i32gather_epi32(_mm512_add_epi32(Am, set1(sgm * j)), (const void *)xl, 4);
++                    macc(wj[j], xv, &ae[m], &ao[m]);
++                }
++            }
++            if (i16 && ++cnt == f->wint) { for (m = 0; m < q->nm; m++) widen(&a3[m], &ae[m], &ao[m]); cnt = 0; }
++            rel = _mm512_add_epi32(rel, dv);
++            {
++                __mmask16 m1 = _mm512_cmplt_epi32_mask(rel, vzero()), m2;
++                rel = _mm512_mask_add_epi32(rel, m1, rel, A2v); cu = _mm512_mask_add_epi32(cu, m1, cu, set1(1));
++                m2 = _mm512_cmpge_epi32_mask(rel, A2v);
++                rel = _mm512_mask_sub_epi32(rel, m2, rel, A2v); cu = _mm512_mask_sub_epi32(cu, m2, cu, set1(1));
++            }
++        }
++        for (m = 0; m < q->nm; m++) {
++            if (i16) widen(&a3[m], &ae[m], &ao[m]);
++            fwd_store(ae[m], ao[m], f->y + (size_t)q->ang[m] * f->ndet + kc, n, lb > l0);
++        }
++    }
++    (void)p;
++}
++
++static void fwd_class(const FW *f, const P *p, const CL *q)
++{
++    const int64_t *s = f->fr + (size_t)FSLOT * q->rep;
++    WC c;
++    int64_t Cq = s[F_CQ], Sq = s[F_SQ], A = llabs(Cq) >= llabs(Sq) ? llabs(Cq) : llabs(Sq);
++    int64_t DW = f->DW, Rw = f->kind == CS_NEAREST ? 0 : s[F_R];
++    int kind = f->kind, nv, win;
++    wc_make(&c, p, s);
++    if (kind == CS_JOSEPH) {
++        win = CS_WIN && (30 * DW) / (4 * A) + 2 <= 31;
++        if (f->wint) { if (win) fwd_joseph_class(f, p, &c, q, 1, 1); else fwd_joseph_class(f, p, &c, q, 0, 1); }
++        else if (win) fwd_joseph_class(f, p, &c, q, 1, 0); else fwd_joseph_class(f, p, &c, q, 0, 0);
++        return;
++    }
++    nv = (int)((2 * Rw + DW) / (2 * A)) + 1;
++    win = CS_WIN && ((15 * DW + 2 * A - 1) / (2 * A) + 1 + nv - 1) <= 31;
++#undef FW1
++#undef FWK
++#define FW1(K, SM, W_) if (f->wint) fwd_win_class(f, p, &c, K, q, nv, SM, W_, 1); else fwd_win_class(f, p, &c, K, q, nv, SM, W_, 0)
++#define FWK(K) if (c.sm) { if (win) { FW1(K, 1, 1); } else { FW1(K, 1, 0); } } else { if (win) { FW1(K, 0, 1); } else { FW1(K, 0, 0); } }
++    if (kind == CS_STRIP) { FWK(CS_STRIP) }
++    else if (kind == CS_LINE) { FWK(CS_LINE) }
++    else { FWK(CS_NEAREST) }
++#undef FW1
++#undef FWK
++}
++
+ static int fwd_ok(const P *p, const int64_t *plan)
+ {
+     const int64_t *fr = plan + plan[H_OFFF];
+@@ -764,6 +1272,17 @@ int cs_tomo2d_forward(const int64_t *plan, const int32_t *x, int64_t *y, int nth
+         }
+     }
+     f.xm = xm; f.xT = xT;
++    {
++        CL *cl;
++        int ncl;
++        if (sym_classes(&p, plan, &cl, &ncl)) {
++            #pragma omp parallel for num_threads(nt) schedule(dynamic, 1)
++            for (a = 0; a < ncl; a++) fwd_class(&f, &p, cl + a);
++            free(cl);
++            free(xm); free(xT);
++            return 0;
++        }
++    }
+     #pragma omp parallel for num_threads(nt) schedule(dynamic, 1)
+     for (a = 0; a < p.nangle; a++) fwd_angle(&f, &p, a);
+     free(xm); free(xT);
