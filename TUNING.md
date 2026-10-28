@@ -532,3 +532,29 @@ One phantom seed; best of 3; shared machine.
 - Gates quick and full (also with CELLSPLIT_NO_I32=1), racecheck, synccheck,
   memcheck clean; no ATOM/RED. The GPU was shared (50-100% busy) during
   this round: absolute ms swing ~2x; the ratios are within one process.
+
+## Round 17: masked operators (one plan, per-call grain and sinogram masks)
+
+All libraries; simple ones zero the inputs and call the plain operator;
+avx512, avx2 and CUDA work only on the voxel mask's bounding box and the
+selected rows (and per angle the bins the box can reach). Gates quick and
+full (incl. 36 large masked-vs-plain cases per library in --full), CUDA
+racecheck / synccheck clean, no ATOM/RED.
+
+N = 2048, 2048 angles, W = 14, disc grain off-centre; seconds; "reach" =
+data mask of the rows the disc can reach, "all" = no data mask; plain = full
+operator. Machine busy (load ~10, GPU shared): CUDA numbers noisy.
+
+| kind | op | disc | avx512 1 thr reach / plain | avx512 48 thr reach / plain | CUDA reach / plain |
+|---|---|---|---|---|---|
+| strip | fwd | 64 | 0.058 / 30.9 | 0.0078 / 0.629 | 0.0003 / 0.110 |
+| strip | back | 64 | 0.052 / 17.8 | 0.0078 / 0.377 | 0.0064 / 0.095 |
+| joseph | fwd | 64 | 0.033 / 5.22 | 0.0078 / 0.117 | 0.00015 / 0.025 |
+| joseph | back | 64 | 0.031 / 3.74 | 0.0064 / 0.085 | 0.0006 / 0.019 |
+| strip_fast | fwd | 256 | 0.280 / 15.4 | 0.0127 / 0.343 | 0.0040 / 0.137 |
+| strip_fast | back | 256 | 0.166 / 7.31 | 0.0117 / 0.144 | 0.0033 / 0.047 |
+
+Limits: 48-thread floor ~3-8 ms at d = 64 (serial box scan of the mask,
+zeroing the full output x, OpenMP start); strip forward without a data mask
+walks all box lines for every bin chunk (0.91 s at d = 64, 1 thread); CUDA
+back on a tiny box has few blocks (splitting angles would need a reduction).

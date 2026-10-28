@@ -12,9 +12,13 @@
 #include <string.h>
 #define cs_tomo2d_forward cs_sc_forward
 #define cs_tomo2d_back cs_sc_back
+#define cs_tomo2d_forward_masked cs_sc_forward_masked
+#define cs_tomo2d_back_masked cs_sc_back_masked
 #include "../scalar_inc/tomo2d.c"
 #undef cs_tomo2d_forward
 #undef cs_tomo2d_back
+#undef cs_tomo2d_forward_masked
+#undef cs_tomo2d_back_masked
 
 #define AI static inline __attribute__((always_inline))
 typedef __m256i V;
@@ -295,6 +299,17 @@ static int fits32(const P *p, int64_t rm)
 
 static int nthr(int nthreads) { return nthreads > 0 ? nthreads : omp_get_max_threads(); }
 
+/* the scalar fallbacks, masked or not */
+static int sc_fwd(const int64_t *plan, const int32_t *x, const uint8_t *vm, const uint8_t *dm, int64_t *y, int nthreads)
+{
+    return vm || dm ? cs_sc_forward_masked(plan, x, vm, dm, y, nthreads) : cs_sc_forward(plan, x, y, nthreads);
+}
+
+static int sc_back(const int64_t *plan, const int32_t *y, const uint8_t *vm, const uint8_t *dm, int64_t *x, int nthreads)
+{
+    return vm || dm ? cs_sc_back_masked(plan, y, vm, dm, x, nthreads) : cs_sc_back(plan, y, x, nthreads);
+}
+
 /* ================= back ================= */
 typedef struct {
     int n0, n1, ndet, nangle, kind, nb_bins, al, W, K;
@@ -306,6 +321,10 @@ typedef struct {
     const uint8_t *mask;
     const int32_t *yp;
     int64_t *x;
+    const uint8_t *vm;           /* voxel mask (NULL = all) */
+    int r0, r1, c0, c1;          /* bounding box of the voxels in both masks */
+    int nact;                    /* angles to do: alist[nact] (NULL: all of them) */
+    const int *alist, *klo, *khi;   /* data mask: selected bin range per angle (NULL: no data mask) */
 } BK;
 
 /* NB bins per voxel-angle (1 NEAREST, 2 JOSEPH, 2-4 STRIP / LINE) or 0 if the fast path does not apply */
@@ -450,10 +469,12 @@ AI void back_tile_k(const BK *b, const P *p, int kind, int NB, int tr, int tc)
     int rb = tr * TRH, cb = tc * TCW, a0, j, i, dy, ch;
     const int al = kind == CS_JOSEPH ? 2 : 1;
     for (i = 0; i < TRH * TCH; i++) ae[i] = ao[i] = a3[i] = vzero();
-    for (a0 = 0; a0 < b->nangle; a0 += AC) {
-        int na = b->nangle - a0 < AC ? b->nangle - a0 : AC;
+    for (a0 = 0; a0 < b->nact; a0 += AC) {
+        int na = b->nact - a0 < AC ? b->nact - a0 : AC;
+        int aj[AC], use[AC];
         for (j = 0; j < na; j++) {
-            const int64_t *s = b->fr + (size_t)FSLOT * (a0 + j);
+            int a = b->alist ? b->alist[a0 + j] : a0 + j;
+            const int64_t *s = b->fr + (size_t)FSLOT * a;
             int64_t R = kind == CS_JOSEPH ? s[F_MX] : s[F_R], E0 = s[F_E0];
             int64_t Tb = (int64_t)(2 * cb - (b->n1 - 1)) * s[F_CQ] + (int64_t)((b->n0 - 1) - 2 * rb) * s[F_SQ];
             int64_t be = kind == CS_JOSEPH ? 2 * E0 + b->DW + 2 * R : (kind == CS_NEAREST ? E0 : E0 + R);
@@ -464,16 +485,21 @@ AI void back_tile_k(const BK *b, const P *p, int kind, int NB, int tr, int tc)
             else { kq = floordiv(P_, b->U); fb = P_ - kq * b->U; }
             fbs[j] = (uint32_t)(fb + nbA * b->U);
             kbs[j] = (int32_t)(kq - nbA + (kind == CS_JOSEPH ? 1 : 0));
+            aj[j] = a;
+            /* data mask: the bins this tile (clamped to the box) can reach hold a selected row? */
+            use[j] = !b->klo || mk_reach(p, s, rb > b->r0 ? rb : b->r0, rb + TRH - 1 < b->r1 ? rb + TRH - 1 : b->r1,
+                                         cb > b->c0 ? cb : b->c0, cb + TCW - 1 < b->c1 ? cb + TCW - 1 : b->c1, b->klo[a], b->khi[a]);
         }
         for (j = 0; j < na; j++) {
-            const int64_t *s = b->fr + (size_t)FSLOT * (a0 + j);
-            const int32_t *yrow = b->yp + (size_t)(a0 + j) * b->ystride + BP;
+            const int64_t *s = b->fr + (size_t)FSLOT * aj[j];
+            const int32_t *yrow = b->yp + (size_t)aj[j] * b->ystride + BP;
             int32_t al2C = (int32_t)(2 * al * s[F_CQ]), al2S = (int32_t)(2 * al * s[F_SQ]);
             int win = b->usewin && (7 * (int64_t)(al2C < 0 ? -al2C : al2C)) / b->U + NB <= 15;
             int dec = al2C < 0;
             WC c;
+            if (!use[j]) continue;
             wc_make(&c, p, s);
-            c.at = b->at ? b->at + a0 + j : NULL;
+            c.at = b->at ? b->at + aj[j] : NULL;
 #define BR(SM, WIN, I16) brows(b, kind, NB, SM, WIN, dec, I16, &c, fbs[j], kbs[j], al2C, al2S, yrow, ae, ao, a3)
             if (b->wint) {
                 if (c.sm) { if (win) BR(1, 1, 1); else BR(1, 0, 1); }
@@ -498,7 +524,7 @@ AI void back_tile_k(const BK *b, const P *p, int kind, int NB, int tr, int tc)
             store_acc(ae[dy * TCH + ch], ao[dy * TCH + ch], tmp, n);
             for (i2 = 0; i2 < n; i2++) {
                 size_t v = (size_t)r * b->n1 + c0 + i2;
-                b->x[v] = b->mask[v] ? tmp[i2] : 0;
+                b->x[v] = b->mask[v] && (!b->vm || b->vm[v]) ? tmp[i2] : 0;
             }
         }
     }
@@ -508,7 +534,7 @@ static void back_tile(const BK *b, const P *p, int tr, int tc)
 {
     int rb = tr * TRH, cb = tc * TCW, r, c, any = 0;
     for (r = rb; r < rb + TRH && r < b->n0 && !any; r++)
-        for (c = cb; c < cb + TCW && c < b->n1; c++) if (b->mask[(size_t)r * b->n1 + c]) { any = 1; break; }
+        for (c = cb; c < cb + TCW && c < b->n1; c++) if (b->mask[(size_t)r * b->n1 + c] && (!b->vm || b->vm[(size_t)r * b->n1 + c])) { any = 1; break; }
     if (!any) {
         for (r = rb; r < rb + TRH && r < b->n0; r++)
             for (c = cb; c < cb + TCW && c < b->n1; c++) b->x[(size_t)r * b->n1 + c] = 0;
@@ -534,31 +560,48 @@ static void back_tile(const BK *b, const P *p, int tr, int tc)
     }
 }
 
-static int back_core(const AT *at, const int64_t *plan, const int32_t *y, int64_t *x, int nthreads)
+static int back_core(const AT *at, const int64_t *plan, const int32_t *y, int64_t *x, int nthreads,
+                     const uint8_t *vm, const uint8_t *dm)
 {
     P p;
     BK b;
-    int err = load(plan, &p), nt, ntr, ntc, t;
+    int err = load(plan, &p), nt, ntr, ntc, t, tr0, tr1, tc0, tc1;
     int64_t bnd[2], i, bad = 0;
     int32_t *yp;
+    int *alist = NULL, *klo = NULL, *khi = NULL;
     size_t ys;
     int64_t ymax = 0;
     if (err) return err;
     if (x == NULL || y == NULL) return CS_ERR_ARG;
-    if (p.kind == CS_STRIP_FAST && at == NULL) return cs_sc_back(plan, y, x, nthreads);
+    if (p.kind == CS_STRIP_FAST && at == NULL) return sc_back(plan, y, vm, dm, x, nthreads);
     memset(&b, 0, sizeof b);
     b.at = at;
-    if (!back_ok(&p, plan, &b)) return cs_sc_back(plan, y, x, nthreads);
+    if (!back_ok(&p, plan, &b)) return sc_back(plan, y, vm, dm, x, nthreads);
     cs_tomo2d_bounds(plan, bnd);
     nt = nthr(nthreads);
     #pragma omp parallel for num_threads(nt) reduction(|:bad) reduction(max:ymax)
     for (i = 0; i < p.nrow; i++) {
         int64_t yv = y[i];
+        if (dm && !dm[i]) continue;
         bad |= (yv > bnd[1] || yv < -bnd[1]);
         if (yv > ymax) ymax = yv;
         if (-yv > ymax) ymax = -yv;
     }
     if (bad) return CS_ERR_RANGE;
+    b.vm = vm;
+    mk_box(&p, vm, &b.r0, &b.r1, &b.c0, &b.c1);
+    if (b.r1 < 0) {
+        memset(x, 0, sizeof(int64_t) * (size_t)p.n0 * p.n1);
+        return 0;
+    }
+    b.nact = p.nangle;
+    if (dm) {
+        alist = (int *)malloc(sizeof(int) * (size_t)p.nangle * 3);
+        if (alist == NULL) return CS_ERR_SPACE;
+        klo = alist + p.nangle; khi = klo + p.nangle;
+        b.nact = mk_angles(&p, dm, alist, klo, khi);
+        b.alist = alist; b.klo = klo; b.khi = khi;
+    }
     b.n0 = p.n0; b.n1 = p.n1; b.ndet = p.ndet; b.nangle = p.nangle; b.kind = p.kind; b.W = p.W; b.K = p.K;
     b.DW = p.DW; b.fr = plan + plan[H_OFFF]; b.mask = p.mask; b.x = x;
     b.usewin = CS_WIN && p.ndet >= 64;
@@ -566,24 +609,34 @@ static int back_core(const AT *at, const int64_t *plan, const int32_t *y, int64_
     b.ystride = p.ndet + BP + (b.usewin ? YR : BP);
     ys = (size_t)b.ystride * p.nangle + 64;
     yp = (int32_t *)calloc(ys, sizeof(int32_t));
-    if (yp == NULL) return CS_ERR_SPACE;
+    if (yp == NULL) { free(alist); return CS_ERR_SPACE; }
+    /* y zero padded; the unselected rows are zero, the angles without a selected row are not touched */
     #pragma omp parallel for num_threads(nt)
-    for (t = 0; t < p.nangle; t++) {
-        const int32_t *ys_ = y + (size_t)t * p.ndet;
-        int32_t *yr = yp + (size_t)t * b.ystride + BP;
-        if (!b.wint) { memcpy(yr, ys_, sizeof(int32_t) * p.ndet); continue; }
-        {   /* yr[k] = y[k] | y[k + 1] << 16 for k = -1 .. ndet - 1 */
-            int k;
-            yr[-1] = (int32_t)((uint32_t)ys_[0] << 16);
-            for (k = 0; k < p.ndet; k++)
-                yr[k] = (int32_t)((uint32_t)(uint16_t)ys_[k] | (k + 1 < p.ndet ? (uint32_t)ys_[k + 1] << 16 : 0u));
-        }
+    for (t = 0; t < b.nact; t++) {
+        int a = alist ? alist[t] : t, k;
+        const int32_t *ys_ = y + (size_t)a * p.ndet;
+        const uint8_t *da = dm ? dm + (size_t)a * p.ndet : NULL;
+        int32_t *yr = yp + (size_t)a * b.ystride + BP;
+        for (k = 0; k < p.ndet; k++) yr[k] = !da || da[k] ? ys_[k] : 0;
+        if (b.wint)   /* yr[k] = y[k] | y[k + 1] << 16 for k = -1 .. ndet - 1, in place, yr[-1] = yr[ndet] = 0 before */
+            for (k = -1; k < p.ndet; k++) yr[k] = (int32_t)((uint32_t)(uint16_t)yr[k] | ((uint32_t)yr[k + 1] << 16));
     }
     b.yp = yp;
     ntr = (p.n0 + TRH - 1) / TRH; ntc = (p.n1 + TCW - 1) / TCW;
+    tr0 = b.r0 / TRH; tr1 = b.r1 / TRH; tc0 = b.c0 / TCW; tc1 = b.c1 / TCW;
+    (void)ntr;
+    /* x outside the tiles of the box: zero */
+    #pragma omp parallel for num_threads(nt)
+    for (t = 0; t < p.n0; t++) {
+        int64_t *xr = x + (size_t)t * p.n1;
+        int e0 = tc0 * TCW, e1 = (tc1 + 1) * TCW < p.n1 ? (tc1 + 1) * TCW : p.n1;
+        if (t / TRH < tr0 || t / TRH > tr1) memset(xr, 0, sizeof(int64_t) * (size_t)p.n1);
+        else { memset(xr, 0, sizeof(int64_t) * (size_t)e0); memset(xr + e1, 0, sizeof(int64_t) * (size_t)(p.n1 - e1)); }
+    }
+    ntc = tc1 - tc0 + 1;
     #pragma omp parallel for num_threads(nt) schedule(dynamic, 1)
-    for (t = 0; t < ntr * ntc; t++) back_tile(&b, &p, t / ntc, t % ntc);
-    free(yp);
+    for (t = 0; t < (tr1 - tr0 + 1) * ntc; t++) back_tile(&b, &p, tr0 + t / ntc, tc0 + t % ntc);
+    free(yp); free(alist);
     return 0;
 }
 
@@ -595,12 +648,23 @@ typedef struct {
     int64_t DW;
     const int64_t *fr;
     const int32_t *xm, *xT;
+    const uint8_t *dm;       /* data mask (NULL = all rows): unselected bins of an angle are skipped, 16 at a time */
     int64_t *y;
 } FW;
 
 /* x line values for the address vector A (relative to xl) */
 #define XF(win, A_, j_) ((win) ? perm2(w0, w1, _mm256_add_epi32(idx, set1(j_))) \
                                : _mm256_i32gather_epi32((const int *)xl, _mm256_add_epi32(A_, set1(j_)), 4))
+
+/* 1 (and y zeroed) if no row of the 16 bins kc .. kc + n - 1 of angle a is selected */
+AI int dm_skip(const FW *f, int a, int kc, int n)
+{
+    int i;
+    if (f->dm == NULL) return 0;
+    for (i = 0; i < n; i++) if (f->dm[(size_t)a * f->ndet + kc + i]) return 0;
+    memset(f->y + (size_t)a * f->ndet + kc, 0, sizeof(int64_t) * (size_t)n);
+    return 1;
+}
 
 /* JOSEPH forward, see src/cuda: two voxels per bin and line; rem in [0, S2) is stepped per line */
 AI void fwd_joseph_angle(const FW *f, const P *p, const WC *c, int a, int win, int i16)
@@ -624,6 +688,7 @@ AI void fwd_joseph_angle(const FW *f, const P *p, const WC *c, int a, int win, i
         int32_t remA[8] __attribute__((aligned(32))), cA[8] __attribute__((aligned(32)));
         V rem, cv, ae = vzero(), ao = vzero(), a3 = vzero(), S2v = set1(S2), stv = set1(step);
         int n = f->ndet - kc < 8 ? f->ndet - kc : 8, cnt = 0;
+        if (dm_skip(f, a, kc, n)) continue;
         for (i = 0; i < 8; i++) {
             int64_t e0 = E0 + (int64_t)(kc + i) * DW, V0 = 2 * e0 + DW - 2 * T0, cq = floordiv(V0, S2);
             remA[i] = (int32_t)(V0 - S2 * cq); cA[i] = (int32_t)cq;
@@ -699,6 +764,7 @@ AI void fwd_win_angle(const FW *f, const P *p, const WC *c, int kind, int a, int
         V rel, cu, ae = vzero(), ao = vzero(), a3 = vzero(), A2v = set1(A2), dv = set1(d);
         int n = f->ndet - kc < 8 ? f->ndet - kc : 8, cnt = 0;
         for (i = 0; i < 8; i++) {
+        if (dm_skip(f, a, kc, n)) continue;
             int64_t lo = E0 + (int64_t)(kc + i) * DW - Rw, c0l = -floordiv(T0 - lo, A2);
             relA[i] = (int32_t)(T0 + A2 * c0l - lo); cA[i] = (int32_t)c0l;
         }
@@ -753,6 +819,7 @@ AI void fwd_win_angle(const FW *f, const P *p, const WC *c, int kind, int a, int
 typedef struct {
     int n0, n1, ndet, r0, r1, c0, c1, xs;
     int64_t DW;
+    const uint8_t *dm;
     const int64_t *fr;
     const AT *at;
     const int32_t *xm;
@@ -898,7 +965,15 @@ static void fwd_fast_angle2(const FF *f, int a, int64_t *acc)
     memcpy(f->y + (size_t)a * f->ndet, ya, sizeof(int64_t) * (size_t)f->ndet);
 }
 
-static int fwd_fast(const P *p, const int64_t *plan, const int32_t *x, int64_t *y, int nthreads, const AT *at)
+/* y[a * ndet + k] = 0 where the data mask is 0 */
+static void dm_zero(int64_t *ya, const uint8_t *da, int ndet)
+{
+    int k;
+    for (k = 0; k < ndet; k++) if (!da[k]) ya[k] = 0;
+}
+
+static int fwd_fast(const P *p, const int64_t *plan, const int32_t *x, int64_t *y, int nthreads, const AT *at,
+                    const uint8_t *vm, const uint8_t *dm)
 {
     FF f;
     int64_t bnd[2], v, bad = 0, xmax = 0;
@@ -908,35 +983,32 @@ static int fwd_fast(const P *p, const int64_t *plan, const int32_t *x, int64_t *
     cs_tomo2d_bounds(plan, bnd);
     for (a = 0; a < p->nangle; a++) {
         int64_t A = llabs(fr[(size_t)FSLOT * a + F_CQ]) * 16;
-        if (A >= ((int64_t)1 << 30) || A / p->DW >= ((int64_t)1 << 28)) return cs_sc_forward(plan, x, y, nthreads);
+        if (A >= ((int64_t)1 << 30) || A / p->DW >= ((int64_t)1 << 28)) return sc_fwd(plan, x, vm, dm, y, nthreads);
     }
-    if (p->ndet >= (1 << 28)) return cs_sc_forward(plan, x, y, nthreads);
-    for (v = 0; v < (int64_t)p->n0 * p->n1; v++) {
-        int64_t xv = x[v];
-        bad |= (p->mask[v] && (xv > bnd[0] || xv < -bnd[0]));
-        if (p->mask[v]) { if (xv > xmax) xmax = xv; if (-xv > xmax) xmax = -xv; }
-    }
+    if (p->ndet >= (1 << 28)) return sc_fwd(plan, x, vm, dm, y, nthreads);
+    f.r0 = p->n0; f.r1 = -1; f.c0 = p->n1; f.c1 = -1; f.xs = p->n1 + 16; f.dm = dm;
+    mk_box(p, vm, &f.r0, &f.r1, &f.c0, &f.c1);
+    if (f.r1 < 0) { memset(y, 0, sizeof(int64_t) * (size_t)p->nrow); return 0; }
+    for (r = f.r0; r <= f.r1; r++)
+        for (c = f.c0; c <= f.c1; c++) {
+            v = (int64_t)r * p->n1 + c;
+            if (p->mask[v] && (!vm || vm[v])) {
+                int64_t xv = x[v];
+                bad |= (xv > bnd[0] || xv < -bnd[0]);
+                if (xv > xmax) xmax = xv;
+                if (-xv > xmax) xmax = -xv;
+            }
+        }
     if (bad) return CS_ERR_RANGE;
     cmpidx_init();
     f.i32 = xmax * 8 * ((int64_t)1 << p->W) < ((int64_t)1 << 31);
     f.n0 = p->n0; f.n1 = p->n1; f.ndet = p->ndet; f.DW = p->DW; f.fr = fr; f.at = at; f.y = y;
-    f.r0 = p->n0; f.r1 = -1; f.c0 = p->n1; f.c1 = -1; f.xs = p->n1 + 16;
-    for (r = 0; r < p->n0; r++)
-        for (c = 0; c < p->n1; c++)
-            if (p->mask[(size_t)r * p->n1 + c]) {
-                if (r < f.r0) f.r0 = r;
-                if (r > f.r1) f.r1 = r;
-                if (c < f.c0) f.c0 = c;
-                if (c > f.c1) f.c1 = c;
-            }
     xm = (int32_t *)calloc((size_t)p->n0 * f.xs + 64, sizeof(int32_t));
     if (xm == NULL) return CS_ERR_SPACE;
-    for (r = 0; r < p->n0; r++)
-        for (c = 0; c < p->n1; c++) { size_t i = (size_t)r * p->n1 + c; xm[(size_t)r * f.xs + c] = p->mask[i] ? x[i] : 0; }
+    for (r = f.r0; r <= f.r1; r++)
+        for (c = f.c0; c <= f.c1; c++) { size_t i = (size_t)r * p->n1 + c; xm[(size_t)r * f.xs + c] = p->mask[i] && (!vm || vm[i]) ? x[i] : 0; }
     f.xm = xm;
-    if (f.r1 < 0) {
-        memset(y, 0, sizeof(int64_t) * (size_t)p->nrow);
-    } else {
+    {
         #pragma omp parallel num_threads(nt)
         {
             int64_t *acc = (int64_t *)malloc(sizeof(int64_t) * ((size_t)p->ndet + 2 * FACC));
@@ -944,8 +1016,11 @@ static int fwd_fast(const P *p, const int64_t *plan, const int32_t *x, int64_t *
             #pragma omp for schedule(dynamic, 1)
             for (aa = 0; aa < p->nangle; aa++) {
                 int64_t c2 = 2 * llabs(fr[(size_t)FSLOT * aa + F_CQ]);
+                const uint8_t *da = dm ? dm + (size_t)aa * p->ndet : NULL;
+                if (da && mk_first(da, NULL, p->ndet) == p->ndet) { memset(y + (size_t)aa * p->ndet, 0, sizeof(int64_t) * (size_t)p->ndet); continue; }
                 if (f.i32 && c2 <= p->DW && !getenv("CELLSPLIT_NO_F32")) fwd_fast_angle2(&f, aa, acc);
                 else fwd_fast_angle(&f, aa, acc);
+                if (da) dm_zero(y + (size_t)aa * p->ndet, da, p->ndet);
             }
             free(acc);
         }
@@ -954,7 +1029,17 @@ static int fwd_fast(const P *p, const int64_t *plan, const int32_t *x, int64_t *
     return 0;
 }
 
+static void fwd_angle1(const FW *f, const P *p, int a);
 static void fwd_angle(const FW *f, const P *p, int a)
+{
+    fwd_angle1(f, p, a);
+    if (f->dm) {
+        int k;
+        for (k = 0; k < f->ndet; k++) if (!f->dm[(size_t)a * f->ndet + k]) f->y[(size_t)a * f->ndet + k] = 0;
+    }
+}
+
+static void fwd_angle1(const FW *f, const P *p, int a)
 {
     const int64_t *s = f->fr + (size_t)FSLOT * a;
     WC c;
@@ -993,51 +1078,52 @@ static int fwd_ok(const P *p, const int64_t *plan)
     return 1;
 }
 
-static int fwd_core(const AT *at, const int64_t *plan, const int32_t *x, int64_t *y, int nthreads)
+static int fwd_core(const AT *at, const int64_t *plan, const int32_t *x, int64_t *y, int nthreads,
+                    const uint8_t *vm, const uint8_t *dm)
 {
     P p;
     FW f;
     int err = load(plan, &p), nt, a, r, c;
-    int64_t bnd[2], bad = 0, v, xmax = 0;
+    int64_t bnd[2], bad = 0, xmax = 0;
     int32_t *xm, *xT;
     size_t nm, nT;
     if (err) return err;
     if (x == NULL || y == NULL) return CS_ERR_ARG;
-    if (p.kind == CS_STRIP_FAST) return at == NULL ? cs_sc_forward(plan, x, y, nthreads) : fwd_fast(&p, plan, x, y, nthreads, at);
-    if (!fwd_ok(&p, plan)) return cs_sc_forward(plan, x, y, nthreads);
+    if (p.kind == CS_STRIP_FAST) return at == NULL ? sc_fwd(plan, x, vm, dm, y, nthreads) : fwd_fast(&p, plan, x, y, nthreads, at, vm, dm);
+    if (!fwd_ok(&p, plan)) return sc_fwd(plan, x, vm, dm, y, nthreads);
     cs_tomo2d_bounds(plan, bnd);
     nt = nthr(nthreads);
+    mk_box(&p, vm, &f.r0, &f.r1, &f.c0, &f.c1);
+    if (f.r1 < 0) { memset(y, 0, sizeof(int64_t) * (size_t)p.nrow); return 0; }
+    /* only the bounding box of the voxels in both masks is read, copied and walked */
     #pragma omp parallel for num_threads(nt) reduction(|:bad) reduction(max:xmax)
-    for (v = 0; v < (int64_t)p.n0 * p.n1; v++) {
-        int64_t xv = x[v];
-        bad |= (p.mask[v] && (xv > bnd[0] || xv < -bnd[0]));
-        if (p.mask[v]) { if (xv > xmax) xmax = xv; if (-xv > xmax) xmax = -xv; }
+    for (r = f.r0; r <= f.r1; r++) {
+        int c1;
+        for (c1 = f.c0; c1 <= f.c1; c1++) {
+            int64_t xv, v1 = (int64_t)r * p.n1 + c1;
+            if (!p.mask[v1] || (vm && !vm[v1])) continue;
+            xv = x[v1];
+            bad |= (xv > bnd[0] || xv < -bnd[0]);
+            if (xv > xmax) xmax = xv;
+            if (-xv > xmax) xmax = -xv;
+        }
     }
     if (bad) return CS_ERR_RANGE;
-    f.n0 = p.n0; f.n1 = p.n1; f.ndet = p.ndet; f.nangle = p.nangle; f.kind = p.kind; f.DW = p.DW;
-    f.r0 = p.n0; f.r1 = -1; f.c0 = p.n1; f.c1 = -1;
-    for (r = 0; r < p.n0; r++)
-        for (c = 0; c < p.n1; c++)
-            if (p.mask[(size_t)r * p.n1 + c]) {
-                if (r < f.r0) f.r0 = r;
-                if (r > f.r1) f.r1 = r;
-                if (c < f.c0) f.c0 = c;
-                if (c > f.c1) f.c1 = c;
-            }
+    f.n0 = p.n0; f.n1 = p.n1; f.ndet = p.ndet; f.nangle = p.nangle; f.kind = p.kind; f.DW = p.DW; f.dm = dm;
     f.xs0 = FP + p.n1 + XR; f.xs1 = FP + p.n0 + XR;
     f.fr = plan + plan[H_OFFF]; f.y = y;
     nm = (size_t)p.n0 * f.xs0 + 64; nT = (size_t)p.n1 * f.xs1 + 64;
     xm = (int32_t *)calloc(nm, sizeof(int32_t)); xT = (int32_t *)calloc(nT, sizeof(int32_t));
     if (xm == NULL || xT == NULL) { free(xm); free(xT); return CS_ERR_SPACE; }
     #pragma omp parallel for num_threads(nt)
-    for (r = 0; r < p.n0; r++) {
+    for (r = f.r0; r <= f.r1; r++) {
         int c1;
-        for (c1 = 0; c1 < p.n1; c1++) { size_t i = (size_t)r * p.n1 + c1; xm[(size_t)r * f.xs0 + FP + c1] = p.mask[i] ? x[i] : 0; }
+        for (c1 = f.c0; c1 <= f.c1; c1++) { size_t i = (size_t)r * p.n1 + c1; xm[(size_t)r * f.xs0 + FP + c1] = p.mask[i] && (!vm || vm[i]) ? x[i] : 0; }
     }
     #pragma omp parallel for num_threads(nt)
-    for (c = 0; c < p.n1; c += 16) {
+    for (c = f.c0 & ~15; c <= f.c1; c += 16) {
         int r0, c1, rr;
-        for (rr = 0; rr < p.n0; rr += 16)
+        for (rr = f.r0 & ~15; rr <= f.r1; rr += 16)
             for (r0 = rr; r0 < rr + 16 && r0 < p.n0; r0++)
                 for (c1 = c; c1 < c + 16 && c1 < p.n1; c1++)
                     xT[(size_t)c1 * f.xs1 + FP + r0] = xm[(size_t)r0 * f.xs0 + FP + c1];
@@ -1055,19 +1141,18 @@ static int fwd_core(const AT *at, const int64_t *plan, const int32_t *x, int64_t
         f.wint = i16_interval(&p, plan, xmax, p.kind == CS_JOSEPH ? 1 : (nvm + 1) / 2);
     }
     if (f.wint) {   /* pairs (x[i], x[i + 1]) in place, increasing i reads the next unchanged value */
+        /* only the box, one entry to the left of it too; everything else is zero = the pair (0, 0) */
         #pragma omp parallel for num_threads(nt)
-        for (r = 0; r < p.n0; r++) {
+        for (r = f.r0; r <= f.r1; r++) {
             int32_t *q = xm + (size_t)r * f.xs0;
             int i;
-            for (i = 0; i < f.xs0 - 1; i++) q[i] = (int32_t)((uint32_t)(uint16_t)q[i] | ((uint32_t)q[i + 1] << 16));
-            q[f.xs0 - 1] = (int32_t)(uint16_t)q[f.xs0 - 1];
+            for (i = FP + f.c0 - 1; i <= FP + f.c1; i++) q[i] = (int32_t)((uint32_t)(uint16_t)q[i] | ((uint32_t)q[i + 1] << 16));
         }
         #pragma omp parallel for num_threads(nt)
-        for (c = 0; c < p.n1; c++) {
+        for (c = f.c0; c <= f.c1; c++) {
             int32_t *q = xT + (size_t)c * f.xs1;
             int i;
-            for (i = 0; i < f.xs1 - 1; i++) q[i] = (int32_t)((uint32_t)(uint16_t)q[i] | ((uint32_t)q[i + 1] << 16));
-            q[f.xs1 - 1] = (int32_t)(uint16_t)q[f.xs1 - 1];
+            for (i = FP + f.r0 - 1; i <= FP + f.r1; i++) q[i] = (int32_t)((uint32_t)(uint16_t)q[i] | ((uint32_t)q[i + 1] << 16));
         }
     }
     f.xm = xm; f.xT = xT;
@@ -1088,7 +1173,23 @@ int cs_tomo2d_forward(const int64_t *plan, const int32_t *x, int64_t *y, int nth
         if ((err = ft_make(&p)) != 0) return err;
         at = at_make(&p);
     }
-    err = fwd_core(at, plan, x, y, nthreads);
+    err = fwd_core(at, plan, x, y, nthreads, NULL, NULL);
+    _mm_free(at); ft_free(&p);
+    return err;
+}
+
+int cs_tomo2d_forward_masked(const int64_t *plan, const int32_t *x, const uint8_t *vmask,
+                             const uint8_t *dmask, int64_t *y, int nthreads)
+{
+    P p;
+    AT *at = NULL;
+    int err = load(plan, &p);
+    if (err) return err;
+    if (p.kind == CS_STRIP_FAST) {
+        if ((err = ft_make(&p)) != 0) return err;
+        at = at_make(&p);
+    }
+    err = fwd_core(at, plan, x, y, nthreads, vmask, dmask);
     _mm_free(at); ft_free(&p);
     return err;
 }
@@ -1103,7 +1204,23 @@ int cs_tomo2d_back(const int64_t *plan, const int32_t *y, int64_t *x, int nthrea
         if ((err = ft_make(&p)) != 0) return err;
         at = at_make(&p);
     }
-    err = back_core(at, plan, y, x, nthreads);
+    err = back_core(at, plan, y, x, nthreads, NULL, NULL);
+    _mm_free(at); ft_free(&p);
+    return err;
+}
+
+int cs_tomo2d_back_masked(const int64_t *plan, const int32_t *y, const uint8_t *vmask,
+                          const uint8_t *dmask, int64_t *x, int nthreads)
+{
+    P p;
+    AT *at = NULL;
+    int err = load(plan, &p);
+    if (err) return err;
+    if (p.kind == CS_STRIP_FAST) {
+        if ((err = ft_make(&p)) != 0) return err;
+        at = at_make(&p);
+    }
+    err = back_core(at, plan, y, x, nthreads, vmask, dmask);
     _mm_free(at); ft_free(&p);
     return err;
 }

@@ -32,6 +32,10 @@ struct Pd {                      /* kernel parameters */
     const int32_t *tab;          /* CS_STRIP_FAST: per-angle tables, 12 NB int32 each (cs_cuda_fast_tables) */
     int jsm;                     /* JOSEPH: RJ << (31 - K) < 2^32 for every angle (hat weights by one umulhi, Fc.RJs) */
     int wint;                    /* steps (lines forward, angles back) summed in int32 before widening; 0 = int64 only */
+    int br0, br1, bc0, bc1;      /* bounding box of the voxels that take part: only these lines (forward) and voxels (back) are done */
+    int nact;                    /* back: angles to do, alist[nact] (NULL: all of them) */
+    const uint8_t *dm;           /* data mask (NULL = all rows) */
+    const int *alist, *klo, *khi;   /* data mask: angles with a selected row, first / last selected bin per angle */
 };
 
 /* I32: products are summed in int32 over wint steps, then added to the int64 sum (host: wint_calc, no overflow) */
@@ -130,22 +134,39 @@ __device__ __forceinline__ int64_t fdiv(int64_t a, int64_t b) /* b > 0 */
     return (a % b < 0) ? q - 1 : q;
 }
 
+/* 0 if no voxel of rows [ra, rb] x cols [ca, cb] (clipped to the box) can have weight in a selected bin of angle a
+ * (as mk_reach in src/scalar_inc) */
+__device__ bool reach(const Pd &p, int a, int ra, int rb, int ca, int cb)
+{
+    ra = max(ra, p.br0); rb = min(rb, p.br1); ca = max(ca, p.bc0); cb = min(cb, p.bc1);
+    if (rb < ra || cb < ca) return false;
+    const int64_t *s = p.fr + (size_t)FSLOT * a;
+    int64_t Cq = s[F_CQ], Sq = s[F_SQ], Rm = max(s[F_R], s[F_MX]), E0 = s[F_E0], tmin = 0, tmax = 0;
+    for (int i = 0; i < 4; i++) {
+        int64_t t = (int64_t)(2 * ((i & 1) ? cb : ca) - (p.n1 - 1)) * Cq + (int64_t)((p.n0 - 1) - 2 * ((i & 2) ? rb : ra)) * Sq;
+        if (i == 0 || t < tmin) tmin = t;
+        if (i == 0 || t > tmax) tmax = t;
+    }
+    return !(fdiv(tmax + Rm - E0, p.DW) + 1 < p.klo[a] || fdiv(tmin - Rm - E0, p.DW) - 1 > p.khi[a]);
+}
+
 #define FP 8     /* fwd: zero columns each side of every row of xm and xT */
 /* xm = x with masked voxels zeroed, rows padded by FP zeros each side; xT[c * xs1 + FP + r] = xm[r * n1 + c] */
-__global__ void prep_kernel(int n0, int n1, int xs0, int xs1, const int32_t *x, const uint8_t *mask, int32_t *xm, int32_t *xT)
+__global__ void prep_kernel(int n0, int n1, int xs0, int xs1, const int32_t *x, const uint8_t *mask, int32_t *xm, int32_t *xT,
+                            int r0, int c0)   /* the 32 x 32 tiles start at (r0, c0): only the box is copied */
 {
     __shared__ int32_t tile[32][33];
-    int c = blockIdx.x * 32 + threadIdx.x, r;
+    int c = c0 + blockIdx.x * 32 + threadIdx.x, r;
     for (int j = threadIdx.y; j < 32; j += blockDim.y) {
-        r = blockIdx.y * 32 + j;
+        r = r0 + blockIdx.y * 32 + j;
         int32_t v = 0;
         if (r < n0 && c < n1) { size_t i = (size_t)r * n1 + c; v = mask[i] ? x[i] : 0; xm[(size_t)r * xs0 + FP + c] = v; }
         tile[j][threadIdx.x] = v;
     }
     __syncthreads();
-    c = blockIdx.y * 32 + threadIdx.x;
+    c = r0 + blockIdx.y * 32 + threadIdx.x;
     for (int j = threadIdx.y; j < 32; j += blockDim.y) {
-        r = blockIdx.x * 32 + j;
+        r = c0 + blockIdx.x * 32 + j;
         if (r < n1 && c < n0) xT[(size_t)r * xs1 + FP + c] = tile[threadIdx.x][j];
     }
 }
@@ -166,14 +187,15 @@ __device__ __forceinline__ void fwd_body(const Pd &p, int a, int k, const int32_
     bool rows = llabs(f.Cq) >= llabs(f.Sq);
     int64_t A = rows ? llabs(f.Cq) : llabs(f.Sq), T0;
     int32_t A2 = (int32_t)(2 * A), d;
-    int nl = rows ? p.n0 : p.n1, nc = rows ? p.n1 : p.n0;
+    int l0 = rows ? p.br0 : p.bc0, l1 = rows ? p.br1 : p.bc1, nc = rows ? p.n1 : p.n0;
     bool mir = rows ? (f.Cq < 0) : (f.Sq > 0);
     if (rows) { T0 = (int64_t)(p.n0 - 1) * f.Sq - (int64_t)(p.n1 - 1) * A; d = (int32_t)(-2 * f.Sq); }
     else      { T0 = -(int64_t)(p.n1 - 1) * f.Cq - (int64_t)(p.n0 - 1) * A; d = (int32_t)(2 * f.Cq); }
+    T0 += (int64_t)l0 * d;   /* the first line of the box */
     int64_t c0 = -fdiv(T0 - lo, A2), c1 = fdiv(hi - T0, A2);
     int32_t rel0 = (int32_t)(T0 + A2 * c0 - lo), rel1 = (int32_t)(hi - (T0 + A2 * c1));
     /* u0 = e0 - t of the voxel at c0 is R - rel0 */
-    for (int l = 0; l < nl; l++) {
+    for (int l = l0; l <= l1; l++) {
         int cl0 = (int)(c0 < 0 ? 0 : c0), cl1 = (int)(c1 > nc - 1 ? nc - 1 : c1);
         if (cl0 <= cl1) {
             int32_t u0 = f.R - rel0 - A2 * (int32_t)(cl0 - c0);
@@ -205,16 +227,17 @@ __device__ __forceinline__ void fwd_win(const Pd &p, const Fc &f, int a, int k, 
     bool rows = llabs(f.Cq) >= llabs(f.Sq);
     int64_t A = rows ? llabs(f.Cq) : llabs(f.Sq), T0;
     int32_t A2 = (int32_t)(2 * A), d;
-    int nl = rows ? p.n0 : p.n1, nc = rows ? p.n1 : p.n0, xs = rows ? p.xs0 : p.xs1;
+    int l0 = rows ? p.br0 : p.bc0, l1 = rows ? p.br1 : p.bc1, nc = rows ? p.n1 : p.n0, xs = rows ? p.xs0 : p.xs1;
     bool mir = rows ? (f.Cq < 0) : (f.Sq > 0);
     if (rows) { T0 = (int64_t)(p.n0 - 1) * f.Sq - (int64_t)(p.n1 - 1) * A; d = (int32_t)(-2 * f.Sq); }
     else      { T0 = -(int64_t)(p.n1 - 1) * f.Cq - (int64_t)(p.n0 - 1) * A; d = (int32_t)(2 * f.Cq); }
+    T0 += (int64_t)l0 * d;   /* the first line of the box */
     int64_t c0l = -fdiv(T0 - lo, A2);
     int32_t rel0 = (int32_t)(T0 + A2 * c0l - lo);
-    const int32_t *xl = (rows ? x : xT) + FP + (mir ? nc - 1 : 0);
+    const int32_t *xl = (rows ? x : xT) + FP + (mir ? nc - 1 : 0) + (size_t)l0 * xs;
     int sg = mir ? -1 : 1;
     int64_t cu = c0l;
-    for (int l = 0; l < nl; l++, xl += xs) {
+    for (int l = l0; l <= l1; l++, xl += xs) {
         int cs = cu < -nv ? -nv : (cu > nc ? nc : (int)cu);
         int32_t u0 = Rw - rel0;
         for (int j = 0; j < nv; j++, u0 -= A2)
@@ -242,15 +265,16 @@ __device__ __forceinline__ void fwd_joseph(const Pd &p, int a, int k, const int3
     bool rows = llabs(f.Cq) >= llabs(f.Sq);
     int64_t A = rows ? llabs(f.Cq) : llabs(f.Sq);
     int32_t A2 = (int32_t)(2 * A), d, S2 = 2 * A2;
-    int nl = rows ? p.n0 : p.n1, nc = rows ? p.n1 : p.n0, xs = rows ? p.xs0 : p.xs1;
+    int l0 = rows ? p.br0 : p.bc0, l1 = rows ? p.br1 : p.bc1, nc = rows ? p.n1 : p.n0, xs = rows ? p.xs0 : p.xs1;
     if (rows) { T0 = (int64_t)(p.n0 - 1) * f.Sq - (int64_t)(p.n1 - 1) * A; d = (int32_t)(-2 * f.Sq); }
     else      { T0 = -(int64_t)(p.n1 - 1) * f.Cq - (int64_t)(p.n0 - 1) * A; d = (int32_t)(2 * f.Cq); }
+    T0 += (int64_t)l0 * d;   /* the first line of the box */
     V0 = 2 * e0 + p.DW - 2 * T0;
     int64_t cq = fdiv(V0, S2);
     int32_t rem = (int32_t)(V0 - S2 * cq), c = (int32_t)cq, step = -2 * d;
     /* the pair (c, c + 1) sits at x[idx(c)], x[idx(c + 1)], idx(c) = nc - 1 - c if MIR: adjacent, lower index nc - 2 - c, weights swapped */
-    const int32_t *xl = (rows ? x : xT) + FP + (MIR ? nc - 2 : 0);
-    for (int l = 0; l < nl; l++, xl += xs) {
+    const int32_t *xl = (rows ? x : xT) + FP + (MIR ? nc - 2 : 0) + (size_t)l0 * xs;
+    for (int l = l0; l <= l1; l++, xl += xs) {
         int cc = c < -2 ? -2 : (c > nc ? nc : c);
         const int32_t *xp = xl + (MIR ? -cc : cc);
         uint32_t w0, w1;
@@ -280,6 +304,7 @@ __global__ void fwd_kernel(Pd p, const int32_t *x, const int32_t *xT, int64_t *y
         a = (int)(i / p.ndet); k = (int)(i - (int64_t)a * p.ndet);
     }
     if (k >= p.ndet) return;
+    if (p.dm && !p.dm[(size_t)a * p.ndet + k]) return;   /* y is zero (host) */
     const int64_t *s = p.fr + (size_t)FSLOT * a;
     if (KIND == CS_JOSEPH) {
         bool rows = llabs(s[F_CQ]) >= llabs(s[F_SQ]), mir = rows ? s[F_CQ] < 0 : s[F_SQ] > 0;
@@ -322,13 +347,14 @@ __device__ __forceinline__ void fwd_strip_grp(const Pd &p, int a, int k, const i
     bool rows = llabs(f.Cq) >= llabs(f.Sq);
     int64_t A = rows ? llabs(f.Cq) : llabs(f.Sq), T0;
     int32_t A2 = (int32_t)(2 * A), d;
-    int nl = rows ? p.n0 : p.n1, nc = rows ? p.n1 : p.n0;
+    int l0 = rows ? p.br0 : p.bc0, l1 = rows ? p.br1 : p.bc1, nc = rows ? p.n1 : p.n0;
     bool mir = rows ? (f.Cq < 0) : (f.Sq > 0);
     if (rows) { T0 = (int64_t)(p.n0 - 1) * f.Sq - (int64_t)(p.n1 - 1) * A; d = (int32_t)(-2 * f.Sq); }
     else      { T0 = -(int64_t)(p.n1 - 1) * f.Cq - (int64_t)(p.n0 - 1) * A; d = (int32_t)(2 * f.Cq); }
+    T0 += (int64_t)l0 * d;   /* the first line of the box */
     int64_t c0 = -fdiv(T0 - lo, A2), c1 = fdiv(hi - T0, A2);
     int32_t rel0 = (int32_t)(T0 + A2 * c0 - lo), rel1 = (int32_t)(hi - (T0 + A2 * c1));
-    for (int l = 0; l < nl; l++) {
+    for (int l = l0; l <= l1; l++) {
         int cl0 = (int)(c0 < 0 ? 0 : c0), cl1 = (int)(c1 > nc - 1 ? nc - 1 : c1);
         if (cl0 <= cl1) {
             int32_t u0 = f.R - rel0 - A2 * (int32_t)(cl0 - c0);
@@ -364,6 +390,11 @@ __global__ void fwd_strip_grp_kernel(Pd p, const int32_t *x, const int32_t *xT, 
 {
     const int a = blockIdx.x, k = (blockIdx.y * FBS + threadIdx.x) * G;
     if (k >= p.ndet) return;
+    if (p.dm) {
+        bool any = false;
+        for (int j = 0; j < G && k + j < p.ndet; j++) any |= p.dm[(size_t)a * p.ndet + k + j] != 0;
+        if (!any) return;
+    }
     const int64_t *s = p.fr + (size_t)FSLOT * a;
     bool sm = ((s[F_RMN] | s[F_RMX]) >> 32) == 0;
     if (p.wint) { if (sm) fwd_strip_grp<G, true, true>(p, a, k, x, xT, y); else fwd_strip_grp<G, false, true>(p, a, k, x, xT, y); }
@@ -420,26 +451,33 @@ __global__ void back_kernel_gen(Pd p, const int32_t *y, int64_t *x)
     __shared__ Fc fs[AC];
     __shared__ int64_t xas[AC];
     __shared__ int32_t e0t[AC];
-    int c = blockIdx.x * BX + threadIdx.x, r = blockIdx.y * BY + threadIdx.y;
+    __shared__ int ai[AC];
+    __shared__ bool use[AC];
+    int c = p.bc0 + blockIdx.x * BX + threadIdx.x, r = p.br0 + blockIdx.y * BY + threadIdx.y;
     int tid = threadIdx.y * BX + threadIdx.x;
     bool act = (r < p.n0 && c < p.n1);
     size_t v = (size_t)r * p.n1 + c;
     if (act && !p.mask[v]) act = false;
-    int64_t X2b = 2 * (int)(blockIdx.x * BX) - (p.n1 - 1), Y2b = (p.n0 - 1) - 2 * (int)(blockIdx.y * BY), sum = 0;
+    int64_t X2b = 2 * (p.bc0 + (int)(blockIdx.x * BX)) - (p.n1 - 1), Y2b = (p.n0 - 1) - 2 * (p.br0 + (int)(blockIdx.y * BY)), sum = 0;
     int dx = threadIdx.x, dy = threadIdx.y;
-    for (int a0 = 0; a0 < p.nangle; a0 += AC) {
-        int na = p.nangle - a0 < AC ? p.nangle - a0 : AC;
+    for (int a0 = 0; a0 < p.nact; a0 += AC) {
+        int na = p.nact - a0 < AC ? p.nact - a0 : AC;
         __syncthreads();
         if (tid < na) {
-            Fc g = getf<KIND>(p, a0 + tid);
+            int a = p.alist ? p.alist[a0 + tid] : a0 + tid;
+            Fc g = getf<KIND>(p, a);
             int64_t Tb = X2b * g.Cq + Y2b * g.Sq;
+            ai[tid] = a;
             fs[tid] = g; xas[tid] = Tb - g.R - g.E0; e0t[tid] = (int32_t)(g.E0 - Tb);
+            use[tid] = p.klo == NULL || reach(p, a, p.br0 + (int)(blockIdx.y * BY), p.br0 + (int)(blockIdx.y * BY) + BY - 1,
+                                              p.bc0 + (int)(blockIdx.x * BX), p.bc0 + (int)(blockIdx.x * BX) + BX - 1);
         }
         __syncthreads();
         if (!act) continue;
         for (int j = 0; j < na; j++) {
+            if (!use[j]) continue;
             const Fc f = fs[j];
-            const int32_t *ya = y + (size_t)(a0 + j) * p.ndet;
+            const int32_t *ya = y + (size_t)ai[j] * p.ndet;
             int32_t trel = 2 * (dx * (int32_t)f.Cq - dy * (int32_t)f.Sq);
             if ((f.RMNh | f.RMXh) == 0) sum += back_ang_gen<KIND, true>(p, f, xas[j], e0t[j], trel, ya);
             else sum += back_ang_gen<KIND, false>(p, f, xas[j], e0t[j], trel, ya);
@@ -514,12 +552,20 @@ __device__ __forceinline__ typename Acc<I32>::T back_vox(const Pd &p, const Fc &
     return sum;
 }
 
-__global__ void pad_kernel(const int32_t *y, int32_t *yp, int ndet, int ystride, int64_t n)
+__global__ void pad_kernel(const int32_t *y, int32_t *yp, int ndet, int ystride, int64_t n, const uint8_t *dm)
 {
     int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
     int64_t a = i / ndet, k = i - a * ndet;
-    yp[a * ystride + BP + k] = y[i];
+    yp[a * ystride + BP + k] = !dm || dm[i] ? y[i] : 0;
+}
+
+/* data mask: y = 0 on the unselected rows (y: forward output or back input) */
+template <typename T>
+__global__ void dmzero_kernel(T *y, const uint8_t *dm, int64_t n)
+{
+    int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n && !dm[i]) y[i] = 0;
 }
 
 template <int KIND, int NB, bool I32, bool P2>
@@ -529,17 +575,22 @@ __global__ void __launch_bounds__(BQ * BR) back_kernel(Pd p, const int32_t *yp, 
     __shared__ uint32_t fbs[BC][4];
     __shared__ int32_t kbs[BC][4];
     const int al = KIND == CS_JOSEPH ? 2 : 1;
+    __shared__ int ai[BC];
+    __shared__ bool use[BC];
     int Gx = BQ * gridDim.x, Gy = BR * gridDim.y;
-    int cb = blockIdx.x * BQ, rb = blockIdx.y * BR;
+    int cb = p.bc0 + blockIdx.x * BQ, rb = p.br0 + blockIdx.y * BR;
     int dx = threadIdx.x, dy = threadIdx.y, tid = dy * BQ + dx;
     int64_t sum[4] = {0, 0, 0, 0};
     typename Acc<I32>::T acc[4] = {0, 0, 0, 0};
     int cnt = 0;
-    for (int a0 = 0; a0 < p.nangle; a0 += BC) {
-        int na = p.nangle - a0 < BC ? p.nangle - a0 : BC;
+    for (int a0 = 0; a0 < p.nact; a0 += BC) {
+        int na = p.nact - a0 < BC ? p.nact - a0 : BC;
         __syncthreads();
         if (tid < na) {
-            Fc g = getf<KIND>(p, a0 + tid);
+            int a = p.alist ? p.alist[a0 + tid] : a0 + tid;
+            Fc g = getf<KIND>(p, a);
+            bool u = p.klo == NULL;
+            ai[tid] = a;
             fs[tid] = g;
             int64_t be = KIND == CS_JOSEPH ? 2 * g.E0 + p.DW + 2 * (int64_t)g.R : (KIND == CS_NEAREST ? g.E0 : g.E0 + g.R);
             for (int qd = 0; qd < 4; qd++) {
@@ -548,12 +599,15 @@ __global__ void __launch_bounds__(BQ * BR) back_kernel(Pd p, const int32_t *yp, 
                 int64_t P = al * Tb - be, kq = fdiv(P, p.U);
                 fbs[tid][qd] = (uint32_t)(P - kq * p.U + p.bias);
                 kbs[tid][qd] = (int)kq - p.nb + (KIND == CS_JOSEPH ? 1 : 0);
+                if (!u) u = reach(p, a, r, r + BR - 1, c, c + BQ - 1);
             }
+            use[tid] = u;
         }
         __syncthreads();
         for (int j = 0; j < na; j++) {
+            if (!use[j]) continue;
             const Fc &f = fs[j];
-            const int roff = (a0 + j) * p.ystride + BP;
+            const int roff = ai[j] * p.ystride + BP;
             int32_t pt = (int32_t)(2 * al) * (dx * (int32_t)f.Cq - dy * (int32_t)f.Sq);
             if (KIND == CS_JOSEPH ? p.jsm : (f.RMNh | f.RMXh) == 0) {
                 #pragma unroll
@@ -623,13 +677,14 @@ __device__ __forceinline__ void fwd_fast(const Pd &p, const int32_t *tb, int a, 
     bool rows = llabs(f.Cq) >= llabs(f.Sq);
     int64_t A = rows ? llabs(f.Cq) : llabs(f.Sq), T0;
     int32_t elo = (int32_t)(e0 - lo), A2 = (int32_t)(2 * A), d;
-    int nl = rows ? p.n0 : p.n1, nc = rows ? p.n1 : p.n0;
+    int l0 = rows ? p.br0 : p.bc0, l1 = rows ? p.br1 : p.bc1, nc = rows ? p.n1 : p.n0;
     bool mir = rows ? (f.Cq < 0) : (f.Sq > 0);
     if (rows) { T0 = (int64_t)(p.n0 - 1) * f.Sq - (int64_t)(p.n1 - 1) * A; d = (int32_t)(-2 * f.Sq); }
     else      { T0 = -(int64_t)(p.n1 - 1) * f.Cq - (int64_t)(p.n0 - 1) * A; d = (int32_t)(2 * f.Cq); }
+    T0 += (int64_t)l0 * d;   /* the first line of the box */
     int64_t c0 = -fdiv(T0 - lo, A2), c1 = fdiv(hi - T0, A2);
     int32_t rel0 = (int32_t)(T0 + A2 * c0 - lo), rel1 = (int32_t)(hi - (T0 + A2 * c1));
-    for (int l = 0; l < nl; l++) {
+    for (int l = l0; l <= l1; l++) {
         int cl0 = (int)(c0 < 0 ? 0 : c0), cl1 = (int)(c1 > nc - 1 ? nc - 1 : c1);
         if (cl0 <= cl1) {
             int32_t u0 = elo - rel0 - A2 * (int32_t)(cl0 - c0);
@@ -669,6 +724,7 @@ __global__ void fwd_fast_kernel(Pd p, const int32_t *x, const int32_t *xT, int64
         tb = p.tab + (size_t)12 * NB * a;
     }
     if (k >= p.ndet) return;
+    if (p.dm && !p.dm[(size_t)a * p.ndet + k]) return;
     if (p.wint) fwd_fast<NB, true>(p, tb, a, k, x, xT, y); else fwd_fast<NB, false>(p, tb, a, k, x, xT, y);
 }
 
@@ -690,6 +746,14 @@ __global__ void __launch_bounds__(FBS) fwd_fast_v_kernel(Pd p, const int32_t *x,
     __shared__ int32_t st[2][FBS];   /* st[b][k]: first voxel j of chunk b with kk[j] >= k - NB + 1 (VC if none) */
     int buf = 0;
     const int a = blockIdx.x, kt = blockIdx.y * FBS, tid = threadIdx.x;
+    if (p.dm) {   /* no selected bin in this block: y is zero, nothing to do (warp votes, no atomics) */
+        __shared__ int wf[FBS / 32];
+        wf[tid >> 5] = __any_sync(0xffffffffu, kt + tid < p.ndet && p.dm[(size_t)a * p.ndet + kt + tid]);
+        __syncthreads();
+        int any = 0;
+        for (int w = 0; w < FBS / 32; w++) any |= wf[w];
+        if (!any) return;
+    }
     for (int i = tid; i < 12 * NB; i += FBS) ts[i] = p.tab[(size_t)12 * NB * a + i];
     st[0][tid] = VC; st[1][tid] = VC;
     __syncthreads();
@@ -700,16 +764,17 @@ __global__ void __launch_bounds__(FBS) fwd_fast_v_kernel(Pd p, const int32_t *x,
     bool rows = llabs(f.Cq) >= llabs(f.Sq);
     int64_t A = rows ? llabs(f.Cq) : llabs(f.Sq), T0;
     int32_t A2 = (int32_t)(2 * A), d;
-    int nl = rows ? p.n0 : p.n1, nc = rows ? p.n1 : p.n0;
+    int l0 = rows ? p.br0 : p.bc0, l1 = rows ? p.br1 : p.bc1, nc = rows ? p.n1 : p.n0;
     bool mir = rows ? (f.Cq < 0) : (f.Sq > 0);
     if (rows) { T0 = (int64_t)(p.n0 - 1) * f.Sq - (int64_t)(p.n1 - 1) * A; d = (int32_t)(-2 * f.Sq); }
     else      { T0 = -(int64_t)(p.n1 - 1) * f.Cq - (int64_t)(p.n0 - 1) * A; d = (int32_t)(2 * f.Cq); }
+    T0 += (int64_t)l0 * d;   /* the first line of the box */
     int64_t c0 = -fdiv(T0 - lo, A2), c1 = fdiv(hi - T0, A2);
     int32_t rel0 = (int32_t)(T0 + A2 * c0 - lo), rel1 = (int32_t)(hi - (T0 + A2 * c1));
     int cnt = 0;
     int32_t acc = 0;
     const int k = tid;
-    for (int l = 0; l < nl; l++) {
+    for (int l = l0; l <= l1; l++) {
         int cl0 = (int)(c0 < 0 ? 0 : c0), cl1 = (int)(c1 > nc - 1 ? nc - 1 : c1);
         if (cl0 <= cl1) {
             const int32_t *xl = (rows ? x + (size_t)l * p.xs0 : xT + (size_t)l * p.xs1) + FP;
@@ -764,19 +829,24 @@ __global__ void __launch_bounds__(BQ * BR) back_fast_kernel(Pd p, const int32_t 
     __shared__ int32_t cq[BCF], sq[BCF];
     __shared__ uint32_t fbs[BCF][4];
     __shared__ int32_t kbs[BCF][4];
+    __shared__ int ai[BCF];
+    __shared__ bool use[BCF];
     int Gx = BQ * gridDim.x, Gy = BR * gridDim.y;
-    int cb = blockIdx.x * BQ, rb = blockIdx.y * BR;
+    int cb = p.bc0 + blockIdx.x * BQ, rb = p.br0 + blockIdx.y * BR;
     int dx = threadIdx.x, dy = threadIdx.y, tid = dy * BQ + dx;
     int64_t sum[4] = {0, 0, 0, 0};
     typename Acc<I32>::T acc[4] = {0, 0, 0, 0};
     int cnt = 0;
     const int32_t one = (int32_t)((int64_t)1 << p.W);
-    for (int a0 = 0; a0 < p.nangle; a0 += BCF) {
-        int na = p.nangle - a0 < BCF ? p.nangle - a0 : BCF;
+    for (int a0 = 0; a0 < p.nact; a0 += BCF) {
+        int na = p.nact - a0 < BCF ? p.nact - a0 : BCF;
         __syncthreads();
-        for (int i = tid; i < na * 12 * NB; i += BQ * BR) ts[i] = p.tab[(size_t)12 * NB * a0 + i];
+        if (tid < na) ai[tid] = p.alist ? p.alist[a0 + tid] : a0 + tid;
+        __syncthreads();
+        for (int i = tid; i < na * 12 * NB; i += BQ * BR) ts[i] = p.tab[(size_t)12 * NB * ai[i / (12 * NB)] + i % (12 * NB)];
         if (tid < na) {
-            Fc g = getf<CS_STRIP_FAST>(p, a0 + tid);
+            Fc g = getf<CS_STRIP_FAST>(p, ai[tid]);
+            bool u = p.klo == NULL;
             cq[tid] = (int32_t)g.Cq; sq[tid] = (int32_t)g.Sq;
             int64_t be = g.E0 + g.R;
             for (int qd = 0; qd < 4; qd++) {
@@ -785,12 +855,15 @@ __global__ void __launch_bounds__(BQ * BR) back_fast_kernel(Pd p, const int32_t 
                 int64_t P = Tb - be, kq = fdiv(P, p.U);
                 fbs[tid][qd] = (uint32_t)(P - kq * p.U + p.bias);
                 kbs[tid][qd] = (int)kq - p.nb;
+                if (!u) u = reach(p, ai[tid], r, r + BR - 1, c, c + BQ - 1);
             }
+            use[tid] = u;
         }
         __syncthreads();
         for (int j = 0; j < na; j++) {
+            if (!use[j]) continue;
             const int32_t *tb = ts + 12 * NB * j;
-            const int32_t *yrow = yp + (size_t)(a0 + j) * p.ystride + BP;
+            const int32_t *yrow = yp + (size_t)ai[j] * p.ystride + BP;
             int32_t pt = 2 * (dx * cq[j] - dy * sq[j]);
             #pragma unroll
             for (int qd = 0; qd < 4; qd++) {
@@ -916,13 +989,17 @@ static int grp_calc(const int64_t *plan, const Host *h)
     return g;
 }
 
-static int run(const int64_t *plan, const void *in, void *out, int fwd)
+extern "C" int cs_cuda_masks(const int64_t *plan, const uint8_t *vm, const uint8_t *dm, uint8_t *emask, int *box,
+                             int *alist, int *klo, int *khi);
+
+static int run(const int64_t *plan, const void *in, void *out, int fwd, const uint8_t *vm, const uint8_t *dm)
 {
     Host h;
     int err = hload(plan, &h), ret = 0, grp = 1;
     int64_t bnd[2], top, nv, i, nin, nout, vmax = 0;
     int64_t *dfr = NULL, *dout = NULL;
-    uint8_t *dmask = NULL;
+    uint8_t *dmask = NULL, *emask = NULL, *ddm = NULL;
+    int *mlist = NULL, *dlist = NULL, box[4], nact;
     int32_t *din = NULL, *dxm = NULL, *dxT = NULL;
     cudaEvent_t e0, e1, e2;
     int nbf;
@@ -935,6 +1012,12 @@ static int run(const int64_t *plan, const void *in, void *out, int fwd)
     if (in == NULL || out == NULL) return CS_ERR_ARG;
     mask = (const uint8_t *)(plan + plan[H_OFFM]);
     nv = (int64_t)h.n0 * h.n1;
+    /* masks: the voxels taking part (plan mask and vm), their bounding box, the angles with a selected row */
+    mlist = (int *)malloc(sizeof(int) * 3 * (size_t)h.nangle);
+    if (vm) emask = (uint8_t *)malloc((size_t)nv);
+    if (mlist == NULL || (vm && emask == NULL)) { ret = CS_ERR_SPACE; goto done; }
+    nact = cs_cuda_masks(plan, vm, dm, emask, box, mlist, mlist + h.nangle, mlist + 2 * h.nangle);
+    if (emask) mask = emask;
     top = (int64_t)1 << (62 - h.W);
     bnd[0] = top / (h.nactive > 0 ? h.nactive : 1) - 1;
     bnd[1] = top / h.nrow - 1;
@@ -942,21 +1025,25 @@ static int run(const int64_t *plan, const void *in, void *out, int fwd)
     if (bnd[1] > INT32_MAX) bnd[1] = INT32_MAX;
     if (fwd) {
         const int32_t *x = (const int32_t *)in;
-        for (i = 0; i < nv; i++) {
-            int64_t xv = x[i];
-            if (mask[i] && (xv > bnd[0] || xv < -bnd[0])) return CS_ERR_RANGE;
-            if (mask[i] && llabs(xv) > vmax) vmax = llabs(xv);
-        }
+        for (int r = box[0]; r <= box[1]; r++)
+            for (int c = box[2]; c <= box[3]; c++) {
+                i = (int64_t)r * h.n1 + c;
+                int64_t xv = x[i];
+                if (mask[i] && (xv > bnd[0] || xv < -bnd[0])) { ret = CS_ERR_RANGE; goto done; }
+                if (mask[i] && llabs(xv) > vmax) vmax = llabs(xv);
+            }
         nin = nv; nout = h.nrow;
     } else {
         const int32_t *y = (const int32_t *)in;
         for (i = 0; i < h.nrow; i++) {
             int64_t yv = y[i];
-            if (yv > bnd[1] || yv < -bnd[1]) return CS_ERR_RANGE;
+            if (dm && !dm[i]) continue;
+            if (yv > bnd[1] || yv < -bnd[1]) { ret = CS_ERR_RANGE; goto done; }
             if (llabs(yv) > vmax) vmax = llabs(yv);
         }
         nin = h.nrow; nout = nv;
     }
+    if (box[1] < box[0]) { memset(out, 0, sizeof(int64_t) * (size_t)nout); goto done; }   /* nothing takes part */
     p.n0 = h.n0; p.n1 = h.n1; p.G = h.G; p.W = h.W; p.K = h.G + 2; p.ndet = h.ndet;
     p.nangle = h.nangle; p.DW = h.DW; p.recip = UINT64_MAX / (uint64_t)h.DW; p.DW32 = (int32_t)h.DW;
     p.dws = (h.DW & (h.DW - 1)) == 0 ? __builtin_ctzll((unsigned long long)h.DW) : -1;
@@ -967,6 +1054,14 @@ static int run(const int64_t *plan, const void *in, void *out, int fwd)
     cudaMemcpy(dmask, mask, nv, cudaMemcpyHostToDevice);
     cudaMemcpy(din, in, sizeof(int32_t) * nin, cudaMemcpyHostToDevice);
     p.fr = dfr; p.mask = dmask;
+    p.br0 = box[0]; p.br1 = box[1]; p.bc0 = box[2]; p.bc1 = box[3];
+    p.nact = h.nangle; p.dm = NULL; p.alist = p.klo = p.khi = NULL;
+    if (dm) {
+        if (cudaMalloc(&ddm, h.nrow) || cudaMalloc(&dlist, sizeof(int) * 3 * (size_t)h.nangle)) { ret = CS_ERR_SPACE; goto done; }
+        cudaMemcpy(ddm, dm, h.nrow, cudaMemcpyHostToDevice);
+        cudaMemcpy(dlist, mlist, sizeof(int) * 3 * (size_t)h.nangle, cudaMemcpyHostToDevice);
+        p.dm = ddm; p.nact = nact; p.alist = dlist; p.klo = dlist + h.nangle; p.khi = dlist + 2 * h.nangle;
+    }
     nbf = fast_nb(plan, &h, &p);
     if (h.kind == CS_STRIP_FAST) {      /* the entry points checked nbf > 0 */
         int nbm = cs_cuda_fast_tables(plan, 0, NULL);
@@ -987,8 +1082,9 @@ static int run(const int64_t *plan, const void *in, void *out, int fwd)
         p.xs0 = h.n1 + 2 * FP; p.xs1 = h.n0 + 2 * FP;
         if (cudaMalloc(&dxm, sizeof(int32_t) * (size_t)h.n0 * p.xs0) || cudaMalloc(&dxT, sizeof(int32_t) * (size_t)h.n1 * p.xs1)) { ret = CS_ERR_SPACE; goto done; }
         cudaMemset(dxm, 0, sizeof(int32_t) * (size_t)h.n0 * p.xs0); cudaMemset(dxT, 0, sizeof(int32_t) * (size_t)h.n1 * p.xs1);
-        dim3 pb(32, 8), pg((h.n1 + 31) / 32, (h.n0 + 31) / 32);
-        prep_kernel<<<pg, pb>>>(h.n0, h.n1, p.xs0, p.xs1, din, dmask, dxm, dxT);
+        if (dm) cudaMemset(dout, 0, sizeof(int64_t) * (size_t)nout);   /* kernels skip the unselected rows */
+        dim3 pb(32, 8), pg((box[3] - box[2]) / 32 + 1, (box[1] - box[0]) / 32 + 1);
+        prep_kernel<<<pg, pb>>>(h.n0, h.n1, p.xs0, p.xs1, din, dmask, dxm, dxT, box[0], box[2]);
         cudaEventRecord(e2);
         grp = grp_calc(plan, &h);
         dim3 fg(h.nangle, (h.ndet + FBS - 1) / FBS);
@@ -1009,14 +1105,16 @@ static int run(const int64_t *plan, const void *in, void *out, int fwd)
         else if (h.kind == CS_LINE) fwd_kernel<CS_LINE><<<fg, FBS>>>(p, dxm, dxT, dout);
         else if (h.kind == CS_JOSEPH) fwd_kernel<CS_JOSEPH><<<fg, FBS>>>(p, dxm, dxT, dout);
         else fwd_kernel<CS_NEAREST><<<fg, FBS>>>(p, dxm, dxT, dout);
+        if (dm) dmzero_kernel<int64_t><<<(unsigned)((nout + 255) / 256), 256>>>(dout, ddm, nout);
     } else if (nbf > 0) {
 #define BK1(IV, PV, ...) { const bool I = IV, P = PV; __VA_ARGS__<<<bg, bb>>>(p, dyp, dout); }
 #define BK(...) do { if (p.wint) { if (p.us >= 0) BK1(true, true, __VA_ARGS__) else BK1(true, false, __VA_ARGS__) } \
                      else { if (p.us >= 0) BK1(false, true, __VA_ARGS__) else BK1(false, false, __VA_ARGS__) } } while (0)
-        dim3 bg((h.n1 + 2 * BQ - 1) / (2 * BQ), (h.n0 + 2 * BR - 1) / (2 * BR)), bb(BQ, BR);
+        dim3 bg((box[3] - box[2] + 2 * BQ) / (2 * BQ), (box[1] - box[0] + 2 * BR) / (2 * BR)), bb(BQ, BR);
+        cudaMemset(dout, 0, sizeof(int64_t) * (size_t)nout);   /* the kernels write the box only */
         if (cudaMalloc(&dyp, sizeof(int32_t) * (size_t)p.ystride * h.nangle)) { ret = CS_ERR_SPACE; goto done; }
         cudaMemset(dyp, 0, sizeof(int32_t) * (size_t)p.ystride * h.nangle);
-        pad_kernel<<<(unsigned)((nin + 255) / 256), 256>>>(din, dyp, h.ndet, p.ystride, nin);
+        pad_kernel<<<(unsigned)((nin + 255) / 256), 256>>>(din, dyp, h.ndet, p.ystride, nin, ddm);
         cudaEventRecord(e2);
         if (h.kind == CS_STRIP_FAST) {
             if (NBT == 2) BK(back_fast_kernel<2, I, P>);
@@ -1034,7 +1132,9 @@ static int run(const int64_t *plan, const void *in, void *out, int fwd)
         } else if (h.kind == CS_JOSEPH) BK(back_kernel<CS_JOSEPH, 2, I, P>);
         else BK(back_kernel<CS_NEAREST, 1, I, P>);
     } else {
-        dim3 bg((h.n1 + BX - 1) / BX, (h.n0 + BY - 1) / BY), bb(BX, BY);
+        dim3 bg((box[3] - box[2] + BX) / BX, (box[1] - box[0] + BY) / BY), bb(BX, BY);
+        cudaMemset(dout, 0, sizeof(int64_t) * (size_t)nout);
+        if (dm) dmzero_kernel<int32_t><<<(unsigned)((nin + 255) / 256), 256>>>(din, ddm, nin);
         cudaEventRecord(e2);
         if (h.kind == CS_STRIP) back_kernel_gen<CS_STRIP><<<bg, bb>>>(p, din, dout);
         else if (h.kind == CS_LINE) back_kernel_gen<CS_LINE><<<bg, bb>>>(p, din, dout);
@@ -1051,7 +1151,7 @@ static int run(const int64_t *plan, const void *in, void *out, int fwd)
     if (cudaGetLastError() != cudaSuccess) { ret = CS_ERR_ARG; goto done; }
     cudaMemcpy(out, dout, sizeof(int64_t) * nout, cudaMemcpyDeviceToHost);
 done:
-    free(htab); cudaFree(dtab); cudaFree(dyp); cudaFree(dxm); cudaFree(dxT); cudaFree(dfr); cudaFree(dmask); cudaFree(din); cudaFree(dout);
+    free(htab); free(mlist); free(emask); cudaFree(ddm); cudaFree(dlist); cudaFree(dtab); cudaFree(dyp); cudaFree(dxm); cudaFree(dxT); cudaFree(dfr); cudaFree(dmask); cudaFree(din); cudaFree(dout);
     return ret;
 }
 
@@ -1091,7 +1191,16 @@ extern "C" int cs_tomo2d_forward(const int64_t *plan, const int32_t *x, int64_t 
     (void)nthreads;
     if (plan == NULL || plan[H_MAGIC] != MAGIC) return CS_ERR_ARG;
     if (!fits32(plan) || !fast_ok(plan)) return CS_ERR_UNSUPPORTED;
-    return run(plan, x, y, 1);
+    return run(plan, x, y, 1, NULL, NULL);
+}
+
+extern "C" int cs_tomo2d_forward_masked(const int64_t *plan, const int32_t *x, const uint8_t *vmask, const uint8_t *dmask,
+                                        int64_t *y, int nthreads)
+{
+    (void)nthreads;
+    if (plan == NULL || plan[H_MAGIC] != MAGIC) return CS_ERR_ARG;
+    if (!fits32(plan) || !fast_ok(plan)) return CS_ERR_UNSUPPORTED;
+    return run(plan, x, y, 1, vmask, dmask);
 }
 
 extern "C" int cs_tomo2d_back(const int64_t *plan, const int32_t *y, int64_t *x, int nthreads)
@@ -1099,5 +1208,14 @@ extern "C" int cs_tomo2d_back(const int64_t *plan, const int32_t *y, int64_t *x,
     (void)nthreads;
     if (plan == NULL || plan[H_MAGIC] != MAGIC) return CS_ERR_ARG;
     if (!fits32(plan) || !fast_ok(plan)) return CS_ERR_UNSUPPORTED;
-    return run(plan, y, x, 0);
+    return run(plan, y, x, 0, NULL, NULL);
+}
+
+extern "C" int cs_tomo2d_back_masked(const int64_t *plan, const int32_t *y, const uint8_t *vmask, const uint8_t *dmask,
+                                     int64_t *x, int nthreads)
+{
+    (void)nthreads;
+    if (plan == NULL || plan[H_MAGIC] != MAGIC) return CS_ERR_ARG;
+    if (!fits32(plan) || !fast_ok(plan)) return CS_ERR_UNSUPPORTED;
+    return run(plan, y, x, 0, vmask, dmask);
 }

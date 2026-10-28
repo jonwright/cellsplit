@@ -862,3 +862,117 @@ int cs_tomo2d_csc(const int64_t *plan, int64_t *indptr, int32_t *indices, uint32
     ft_free(&p);
     return err;
 }
+
+/* ---- masked operators: inputs outside the masks zeroed, plain operator, outputs outside zeroed ---- */
+
+int cs_tomo2d_forward_masked(const int64_t *plan, const int32_t *x, const uint8_t *vmask,
+                             const uint8_t *dmask, int64_t *y, int nthreads)
+{
+    P p;
+    int32_t *x2;
+    int64_t v, i, nv;
+    int err = load(plan, &p);
+    if (err) return err;
+    if (x == NULL || y == NULL) return CS_ERR_ARG;
+    nv = (int64_t)p.n0 * p.n1;
+    x2 = (int32_t *)malloc(sizeof(int32_t) * (size_t)(nv + 1));
+    if (x2 == NULL) return CS_ERR_SPACE;
+    for (v = 0; v < nv; v++) x2[v] = (!vmask || vmask[v]) ? x[v] : 0;
+    err = cs_tomo2d_forward(plan, x2, y, nthreads);
+    free(x2);
+    if (!err && dmask) for (i = 0; i < p.nrow; i++) if (!dmask[i]) y[i] = 0;
+    return err;
+}
+
+int cs_tomo2d_back_masked(const int64_t *plan, const int32_t *y, const uint8_t *vmask,
+                          const uint8_t *dmask, int64_t *x, int nthreads)
+{
+    P p;
+    int32_t *y2;
+    int64_t v, i, nv;
+    int err = load(plan, &p);
+    if (err) return err;
+    if (x == NULL || y == NULL) return CS_ERR_ARG;
+    nv = (int64_t)p.n0 * p.n1;
+    y2 = (int32_t *)malloc(sizeof(int32_t) * (size_t)(p.nrow + 1));
+    if (y2 == NULL) return CS_ERR_SPACE;
+    for (i = 0; i < p.nrow; i++) y2[i] = (!dmask || dmask[i]) ? y[i] : 0;
+    err = cs_tomo2d_back(plan, y2, x, nthreads);
+    free(y2);
+    if (!err && vmask) for (v = 0; v < nv; v++) if (!vmask[v]) x[v] = 0;
+    return err;
+}
+
+/* ---- helpers of the masked operators of the vectorised libraries (src/avx512, src/avx2, src/cuda) ---- */
+
+/* first / last index in [0, n) with m[i] && (u == NULL || u[i]); n / -1 if none. 8 bytes at a time. */
+static __attribute__((unused)) int mk_first(const uint8_t *m, const uint8_t *u, int n)
+{
+    int i = 0;
+    for (; i + 8 <= n; i += 8) {
+        uint64_t a, b = ~(uint64_t)0;
+        memcpy(&a, m + i, 8);
+        if (u) memcpy(&b, u + i, 8);
+        if (a & b) break;
+    }
+    for (; i < n; i++) if (m[i] && (!u || u[i])) return i;
+    return n;
+}
+
+static __attribute__((unused)) int mk_last(const uint8_t *m, const uint8_t *u, int n)
+{
+    int i = n;
+    for (; i >= 8; i -= 8) {
+        uint64_t a, b = ~(uint64_t)0;
+        memcpy(&a, m + i - 8, 8);
+        if (u) memcpy(&b, u + i - 8, 8);
+        if (a & b) break;
+    }
+    for (i--; i >= 0; i--) if (m[i] && (!u || u[i])) return i;
+    return -1;
+}
+
+/* bounding box of the voxels in the plan mask and vm (NULL = all); *r1 < *r0 if there are none */
+static __attribute__((unused)) void mk_box(const P *p, const uint8_t *vm, int *r0, int *r1, int *c0, int *c1)
+{
+    int r, lo, hi;
+    *r0 = p->n0; *r1 = -1; *c0 = p->n1; *c1 = -1;
+    for (r = 0; r < p->n0; r++) {
+        const uint8_t *m = p->mask + (size_t)r * p->n1, *u = vm ? vm + (size_t)r * p->n1 : NULL;
+        lo = mk_first(m, u, p->n1);
+        if (lo == p->n1) continue;
+        hi = mk_last(m, u, p->n1);
+        if (r < *r0) *r0 = r;
+        *r1 = r;
+        if (lo < *c0) *c0 = lo;
+        if (hi > *c1) *c1 = hi;
+    }
+}
+
+/* data mask: alist[nact] = the angles with a selected row, klo / khi[a] = first / last selected bin of angle a
+ * (arrays of nangle). Returns nact. */
+static __attribute__((unused)) int mk_angles(const P *p, const uint8_t *dm, int *alist, int *klo, int *khi)
+{
+    int a, n = 0;
+    for (a = 0; a < p->nangle; a++) {
+        const uint8_t *d = dm + (size_t)a * p->ndet;
+        int lo = mk_first(d, NULL, p->ndet);
+        klo[a] = lo; khi[a] = lo == p->ndet ? -1 : mk_last(d, NULL, p->ndet);
+        if (khi[a] >= 0) alist[n++] = a;
+    }
+    return n;
+}
+
+/* 0 if no voxel of rows [ra, rb] x cols [ca, cb] can have weight in a bin of [klo, khi] at the angle with frame slot s */
+static __attribute__((unused)) int mk_reach(const P *p, const int64_t *s, int ra, int rb, int ca, int cb, int klo, int khi)
+{
+    int64_t Cq = s[F_CQ], Sq = s[F_SQ], Rm = s[F_R] > s[F_MX] ? s[F_R] : s[F_MX], E0 = s[F_E0], tmin = 0, tmax = 0, t;
+    int i;
+    for (i = 0; i < 4; i++) {
+        t = (int64_t)(2 * ((i & 1) ? cb : ca) - (p->n1 - 1)) * Cq + (int64_t)((p->n0 - 1) - 2 * ((i & 2) ? rb : ra)) * Sq;
+        if (i == 0 || t < tmin) tmin = t;
+        if (i == 0 || t > tmax) tmax = t;
+    }
+    /* bins with weight lie in floor((t - Rm - E0) / DW) .. floor((t + Rm - E0) / DW); one spare bin each side */
+    return !(floordiv(tmax + Rm - E0, p->DW) + 1 < klo || floordiv(tmin - Rm - E0, p->DW) - 1 > khi);
+}

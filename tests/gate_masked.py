@@ -52,7 +52,37 @@ def run(be, full=False):
             assert got_y == want_y, "forward_masked case %d %r" % (i, c)
             assert got_x == want_x, "back_masked case %d %r" % (i, c)
             ncase += 1
-    return "%d masked forward/back pairs exact (grain, empty, full, NULL masks); %d declined" % (ncase, ndecl)
+    nbig = big_check(be, rs) if (full and not be.is_oracle) else 0
+    return "%d masked forward/back pairs exact (grain, empty, full, NULL masks); %d declined; %d large vs plain" % (
+        ncase, ndecl, nbig)
+
+
+def big_check(be, rs):
+    """Larger problems (the windowed and box-restricted fast paths): masked ==
+    plain operator with zeroed inputs and outputs, all kinds, W 14 and 20."""
+    import math
+    from common import Case
+    k = 0
+    for kind in (0, 1, 2, 3, 4):
+        for W in (14, 20):
+            if kind == 4 and W > 14:
+                continue
+            N = 160
+            c = Case(n0=N, n1=N, mask=None, kind=kind, geom="grid", G=24, W=W,
+                     theta=list(np.linspace(0, math.pi, 90, endpoint=False) + 0.01), ndet=N + 9, width=1.0)
+            p = c.plan(be)
+            bx, by = be.bounds(p)
+            for vm in (grain(rs, N, N), None):
+                for dm in ((rs.rand(p.nrow) < 0.6).astype(np.uint8), None):
+                    vmb = np.ones(p.nvox, bool) if vm is None else vm != 0
+                    dmb = np.ones(p.nrow, bool) if dm is None else dm != 0
+                    x, y = rand_in(rs, p.nvox, min(bx, 30000)), rand_in(rs, p.nrow, min(by, 30000))
+                    want_y = np.where(dmb, be.forward(p, np.where(vmb, x, 0).astype(np.int32)), 0)
+                    want_x = np.where(vmb, be.back(p, np.where(dmb, y, 0).astype(np.int32)), 0)
+                    assert np.array_equal(be.forward_masked(p, x, vm, dm), want_y), "big forward_masked kind %d W %d" % (kind, W)
+                    assert np.array_equal(be.back_masked(p, y, vm, dm), want_x), "big back_masked kind %d W %d" % (kind, W)
+                    k += 1
+    return k
 
 
 if __name__ == "__main__":

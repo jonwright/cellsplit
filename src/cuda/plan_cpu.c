@@ -1,6 +1,22 @@
 /* CPU side of the CUDA build: the plan / sparse code of src/scalar_inc (forward and back renamed cpu_*, see the
  * Makefile) plus the CS_STRIP_FAST per-angle tables for the GPU kernels. */
+#define cs_tomo2d_forward_masked cs_cpu_forward_masked
+#define cs_tomo2d_back_masked cs_cpu_back_masked
 #include "../scalar_inc/tomo2d.c"
+
+/* masks of the masked operators (host side): emask[n0 n1] = plan mask and vm (NULL: not wanted), box[4] = r0, r1, c0, c1
+ * of the voxels in it (r1 < r0 if none); with a data mask alist / klo / khi (nangle each, see mk_angles) and the number of
+ * angles with a selected row is returned, else nangle. */
+int cs_cuda_masks(const int64_t *plan, const uint8_t *vm, const uint8_t *dm, uint8_t *emask, int *box,
+                  int *alist, int *klo, int *khi)
+{
+    P p;
+    int64_t v;
+    if (load(plan, &p)) return 0;
+    if (emask) for (v = 0; v < (int64_t)p.n0 * p.n1; v++) emask[v] = p.mask[v] && (!vm || vm[v]);
+    mk_box(&p, vm, box, box + 1, box + 2, box + 3);
+    return dm ? mk_angles(&p, dm, alist, klo, khi) : p.nangle;
+}
 
 /* out == NULL: the largest bin count nb over the angles (> 0), or a negative error.
  * else out[a * 12 NBT + ...] (int32), NBT >= that nb, per angle:

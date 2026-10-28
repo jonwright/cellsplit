@@ -704,3 +704,43 @@ int cs_tomo2d_csc(const int64_t *plan, int64_t *indptr, int32_t *indices, uint32
     ft_free(&p);
     return err;
 }
+
+/* ---- masked operators: inputs outside the masks zeroed, plain operator, outputs outside zeroed ---- */
+
+int cs_tomo2d_forward_masked(const int64_t *plan, const int32_t *x, const uint8_t *vmask,
+                             const uint8_t *dmask, int64_t *y, int nthreads)
+{
+    P p;
+    int32_t *x2;
+    int64_t v, i, nv;
+    int err = load(plan, &p);
+    if (err) return err;
+    if (x == NULL || y == NULL) return CS_ERR_ARG;
+    nv = (int64_t)p.n0 * p.n1;
+    x2 = (int32_t *)malloc(sizeof(int32_t) * (size_t)(nv + 1));
+    if (x2 == NULL) return CS_ERR_SPACE;
+    for (v = 0; v < nv; v++) x2[v] = (!vmask || vmask[v]) ? x[v] : 0;
+    err = cs_tomo2d_forward(plan, x2, y, nthreads);
+    free(x2);
+    if (!err && dmask) for (i = 0; i < p.nrow; i++) if (!dmask[i]) y[i] = 0;
+    return err;
+}
+
+int cs_tomo2d_back_masked(const int64_t *plan, const int32_t *y, const uint8_t *vmask,
+                          const uint8_t *dmask, int64_t *x, int nthreads)
+{
+    P p;
+    int32_t *y2;
+    int64_t v, i, nv;
+    int err = load(plan, &p);
+    if (err) return err;
+    if (x == NULL || y == NULL) return CS_ERR_ARG;
+    nv = (int64_t)p.n0 * p.n1;
+    y2 = (int32_t *)malloc(sizeof(int32_t) * (size_t)(p.nrow + 1));
+    if (y2 == NULL) return CS_ERR_SPACE;
+    for (i = 0; i < p.nrow; i++) y2[i] = (!dmask || dmask[i]) ? y[i] : 0;
+    err = cs_tomo2d_back(plan, y2, x, nthreads);
+    free(y2);
+    if (!err && vmask) for (v = 0; v < nv; v++) if (!vmask[v]) x[v] = 0;
+    return err;
+}
