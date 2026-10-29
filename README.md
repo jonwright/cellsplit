@@ -1,5 +1,7 @@
 # cellsplit
 
+To pick up the work: see [NEXT.md](NEXT.md).
+
 Split source cells (detector pixels, sample voxels) over destination bins or
 points: tomographic projection and powder rebinning as one operation.
 Integer (fixed point) arithmetic for the splitting.
