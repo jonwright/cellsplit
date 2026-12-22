@@ -153,59 +153,65 @@ static __int128 rnd128(__int128 n, __int128 d)
     return q;
 }
 
-static int ft_make(P *p)
+#define FT_LEN(nb) (4 * ((nb) + 1) * 3)      /* int32 of the table of one angle (at most 4 pieces) */
+
+/* the table of angle a into t; buf: FT_LEN(nb) int32 to hold it, or NULL to allocate */
+static int ft_one(const P *p, int a, struct FTs *t, int32_t *buf)
 {
-    int a, i, j, q, n;
-    int64_t DW = p->DW, one = (int64_t)1 << FB;
+    Fr f;
+    int64_t av[3], cuts[5], DW = p->DW, one = (int64_t)1 << FB;
     P p24 = *p;
+    int i, j, q, n;
     p24.W = 24;
-    p->ft = (struct FTs *)calloc((size_t)p->nangle, sizeof(struct FTs));
-    if (p->ft == NULL) return CS_ERR_SPACE;
-    for (a = 0; a < p->nangle; a++) {
-        Fr f;
-        struct FTs *t = p->ft + a;
-        int64_t av[3], cuts[5];
-        getfr(p, a, &f);
-        f.RMN = f.mn ? ((int64_t)1 << (24 + p->K)) / f.mn : 0;
-        f.RMX = ((int64_t)1 << (24 + p->K)) / f.mx;
-        av[0] = 2 * f.R; av[1] = f.R + f.r; av[2] = f.R - f.r;
-        n = 1; cuts[0] = 0;
-        for (i = 0; i < 3; i++) {
-            int64_t B = (int64_t)((((__int128)fmod_pos(-av[i], DW) << FB) + DW - 1) / DW);
-            if (B <= 0 || B >= one) continue;
-            for (j = 1; j < n && cuts[j] < B; j++) ;
-            if (j < n && cuts[j] == B) continue;
-            memmove(cuts + j + 1, cuts + j, (size_t)(n - j) * sizeof(int64_t));
-            cuts[j] = B; n++;
-        }
-        cuts[n++] = one;
-        t->np = n - 1;
-        t->nb = (int)((2 * f.R) / DW + 2);
-        t->tab = (int32_t *)malloc((size_t)t->np * (size_t)(t->nb + 1) * 3 * sizeof(int32_t));
-        if (t->tab == NULL) { ft_free(p); return CS_ERR_SPACE; }
-        for (q = 0; q < t->np; q++) {
-            int64_t s = cuts[q], e = cuts[q + 1], L = e - s, M = ((int64_t)1 << 31) / L, F1 = s + L / 2;
-            int64_t x1 = ((F1 - s) * M) >> 16, x2 = ((e - s) * M) >> 16;
-            t->s[q] = s; t->M[q] = M;
-            for (j = 0; j <= t->nb; j++) {
-                int32_t *c = t->tab + ((size_t)q * (t->nb + 1) + j) * 3;
-                int64_t u0 = (int64_t)j * DW - f.R, sh = 24 - p->W, hf = (int64_t)1 << (sh - 1);
-                int64_t P0 = (phi(&p24, &f, u0 - (int64_t)(((__int128)s * DW) >> FB)) + hf) >> sh;
-                if (L < 2) { c[0] = (int32_t)P0; c[1] = 0; c[2] = 0; }
-                else {
-                    int64_t P1 = (phi(&p24, &f, u0 - (int64_t)(((__int128)F1 * DW) >> FB)) + hf) >> sh;
-                    int64_t P2 = (phi(&p24, &f, u0 - (int64_t)(((__int128)e * DW) >> FB)) + hf) >> sh;
-                    /* b = Bn / Bd, a = (P1 - P0) / x1 - b x1, exact */
-                    __int128 Bn = (__int128)(P2 - P0) * x1 - (__int128)(P1 - P0) * x2;
-                    __int128 Bd = (__int128)x1 * x2 * (x2 - x1);
-                    __int128 an = (__int128)(P1 - P0) * Bd - Bn * x1 * x1, ad = (__int128)x1 * Bd;
-                    c[0] = (int32_t)P0;
-                    c[1] = (int32_t)rnd128(an * 32768, ad);
-                    c[2] = (int32_t)rnd128(Bn * ((__int128)1 << 30), Bd);
-                }
+    getfr(p, a, &f);
+    f.RMN = f.mn ? ((int64_t)1 << (24 + p->K)) / f.mn : 0;
+    f.RMX = ((int64_t)1 << (24 + p->K)) / f.mx;
+    av[0] = 2 * f.R; av[1] = f.R + f.r; av[2] = f.R - f.r;
+    n = 1; cuts[0] = 0;
+    for (i = 0; i < 3; i++) {
+        int64_t B = (int64_t)((((__int128)fmod_pos(-av[i], DW) << FB) + DW - 1) / DW);
+        if (B <= 0 || B >= one) continue;
+        for (j = 1; j < n && cuts[j] < B; j++) ;
+        if (j < n && cuts[j] == B) continue;
+        memmove(cuts + j + 1, cuts + j, (size_t)(n - j) * sizeof(int64_t));
+        cuts[j] = B; n++;
+    }
+    cuts[n++] = one;
+    t->np = n - 1;
+    t->nb = (int)((2 * f.R) / DW + 2);
+    t->tab = buf ? buf : (int32_t *)malloc((size_t)FT_LEN(t->nb) * sizeof(int32_t));
+    if (t->tab == NULL) return CS_ERR_SPACE;
+    for (q = 0; q < t->np; q++) {
+        int64_t s = cuts[q], e = cuts[q + 1], L = e - s, M = ((int64_t)1 << 31) / L, F1 = s + L / 2;
+        int64_t x1 = ((F1 - s) * M) >> 16, x2 = ((e - s) * M) >> 16;
+        t->s[q] = s; t->M[q] = M;
+        for (j = 0; j <= t->nb; j++) {
+            int32_t *c = t->tab + ((size_t)q * (t->nb + 1) + j) * 3;
+            int64_t u0 = (int64_t)j * DW - f.R, sh = 24 - p->W, hf = (int64_t)1 << (sh - 1);
+            int64_t P0 = (phi(&p24, &f, u0 - (int64_t)(((__int128)s * DW) >> FB)) + hf) >> sh;
+            if (L < 2) { c[0] = (int32_t)P0; c[1] = 0; c[2] = 0; }
+            else {
+                int64_t P1 = (phi(&p24, &f, u0 - (int64_t)(((__int128)F1 * DW) >> FB)) + hf) >> sh;
+                int64_t P2 = (phi(&p24, &f, u0 - (int64_t)(((__int128)e * DW) >> FB)) + hf) >> sh;
+                /* b = Bn / Bd, a = (P1 - P0) / x1 - b x1, exact */
+                __int128 Bn = (__int128)(P2 - P0) * x1 - (__int128)(P1 - P0) * x2;
+                __int128 Bd = (__int128)x1 * x2 * (x2 - x1);
+                __int128 an = (__int128)(P1 - P0) * Bd - Bn * x1 * x1, ad = (__int128)x1 * Bd;
+                c[0] = (int32_t)P0;
+                c[1] = (int32_t)rnd128(an * 32768, ad);
+                c[2] = (int32_t)rnd128(Bn * ((__int128)1 << 30), Bd);
             }
         }
     }
+    return 0;
+}
+
+static int ft_make(P *p)
+{
+    int a;
+    p->ft = (struct FTs *)calloc((size_t)p->nangle, sizeof(struct FTs));
+    if (p->ft == NULL) return CS_ERR_SPACE;
+    for (a = 0; a < p->nangle; a++) if (ft_one(p, a, p->ft + a, NULL)) { ft_free(p); return CS_ERR_SPACE; }
     return 0;
 }
 
@@ -502,6 +508,30 @@ static inline int64_t chv(int64_t s2, int64_t R2, int64_t r2, int64_t mn, int64_
         } \
     } while (0)
 
+/* A frame of a frames plan: one bin [E0, E0 + DW). Visits only the lines (rows if |Cq| >= |Sq|, else columns) and
+ * on them the voxels with a position in [lo, hi], outside which the weight is 0. */
+static int64_t frame_sum(const P *p, const Fr *f, const int32_t *x)
+{
+    const int rows = llabs(f->Cq) >= llabs(f->Sq), nl = rows ? p->n0 : p->n1, nc = rows ? p->n1 : p->n0;
+    const int64_t sc = rows ? 2 * f->Cq : -2 * f->Sq, sl = rows ? -2 * f->Sq : 2 * f->Cq;    /* step along / between lines */
+    const int64_t vc = rows ? 1 : p->n1, vl = rows ? p->n1 : 1, as = sc < 0 ? -sc : sc;
+    const int64_t Rm = f->R > f->mx ? f->R : f->mx;
+    int64_t lo = f->E0 - Rm, hi = f->E0 + p->DW + Rm, sum = 0, l;
+    if (p->kind == CS_STRIP_FAST) { lo = f->E0 + f->R - f->ft->nb * p->DW; hi = f->E0 + f->R + p->DW; }
+    for (l = 0; l < nl; l++) {
+        int64_t t = -(int64_t)(p->n1 - 1) * f->Cq + (int64_t)(p->n0 - 1) * f->Sq + l * sl, c, c0, c1;
+        if (sc > 0) { c0 = -floordiv(t - lo, as); c1 = floordiv(hi - t, as); }
+        else { c0 = -floordiv(hi - t, as); c1 = floordiv(t - lo, as); }
+        if (c0 < 0) c0 = 0;
+        if (c1 > nc - 1) c1 = nc - 1;
+        for (c = c0, t += c0 * sc; c <= c1; c++, t += sc) {
+            int64_t v = l * vl + c * vc;
+            if (p->mask[v]) sum += weight(p, f, t, 0) * (int64_t)x[v];
+        }
+    }
+    return sum;
+}
+
 static int forward_i(const P *pp, const int64_t *plan, const int32_t *x, int64_t *y, int nthreads)
 {
     P p = *pp; Fr f;
@@ -518,6 +548,7 @@ static int forward_i(const P *pp, const int64_t *plan, const int32_t *x, int64_t
     for (a = 0; a < p.nangle; a++) {
         int64_t *ya = y + (size_t)a * p.ndet;
         getfr(&p, a, &f);
+        if (!p.grid) { y[a] = frame_sum(&p, &f, x); continue; }
         for (k = 0; k < p.ndet; k++) ya[k] = 0;
         if (p.kind == CS_NEAREST || p.kind >= CS_JOSEPH) {
         for (r = 0; r < p.n0; r++) {

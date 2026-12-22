@@ -558,3 +558,35 @@ Limits: 48-thread floor ~3-8 ms at d = 64 (serial box scan of the mask,
 zeroing the full output x, OpenMP start); strip forward without a data mask
 walks all box lines for every bin chunk (0.91 s at d = 64, 1 thread); CUDA
 back on a tiny box has few blocks (splitting angles would need a reduction).
+
+## Round 18: CPU forward of pencil-beam scans (frames plans), 2026-12-22
+
+Before: strip, line, joseph and nearest fell back to scalar_inc on one thread,
+and strip_fast scattered every voxel, so every frame visited all n^2 voxels to
+fill one bin. Now src/cpu/frames_fwd.h (shared by avx2 and avx512) walks the
+lines of the volume along the ray and takes the 2-16 voxels per line the bin can
+reach; lanes = consecutive lines of one frame, x by gathers, one OpenMP task per
+32 frames. scalar_inc has the same walk (frame_sum). The strip_fast tables are
+made per frame on the stack, not for all frames in advance.
+
+EPYC 9454, forward, ms, best of 3, bench/bench_frames.py (n steps of dty x 32
+angles, angle fastest), int32 input, W = 24 (strip_fast 14):
+
+| n | frames | kind | before, 1 / 8 thr | now, 1 / 8 / 48 thr | CUDA |
+|---|---|---|---|---|---|
+| 256 | 8192 | strip | 1131 / 1128 | 9.7 / 1.5 / 0.8 | 0.7 |
+| 256 | 8192 | strip_fast | 880 / 113 | 11.9 / 1.7 / 1.1 | 6.2 |
+| 256 | 8192 | joseph | 1532 / 1517 | 3.2 / 0.6 / 0.6 | 0.5 |
+| 1024 | 32768 | strip | not run | 154 / 21.9 / 7.5 | 4.0 |
+| 2048 | 65536 | strip | not run | 751 / 108 / 28.5 | 11.0 |
+| 2048 | 65536 | joseph | not run | 224 / 34 / 17.0 | 8.4 |
+
+avx2 on the same machine: 10-100% slower than avx512 on one thread, about the
+same on 48. Portable code, one thread, n = 256: strip 34 ms (was 1131). Frames in
+random order cost 15-75% more (cache misses along the ray). Beams wider than about 10
+voxels and G > 28 use the portable walk (one thread).
+
+Found on the way: the int16 paths of avx2 and avx512 (W <= 14; joseph and
+nearest; forward and back; grid plans too) accepted |value| = 32768, but +32768
+is not an int16, so exactly that value gave wrong sums. The limit is now 32767;
+gate_operator and gate_cross test it.

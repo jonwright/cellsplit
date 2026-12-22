@@ -76,7 +76,7 @@ AI void macc(V w, V y, V *ae, V *ao)
     *ao = _mm512_add_epi64(*ao, _mm512_mul_epi32(_mm512_srli_epi64(w, 32), _mm512_srli_epi64(y, 32)));
 }
 
-/* int16 path (VNNI): weights (< 2^15 when W <= 14) and values (|v| <= 32768) as int16 pairs, one
+/* int16 path (VNNI): weights (< 2^15 when W <= 14) and values (|v| <= 32767) as int16 pairs, one
  * _mm512_dpwssd_epi32 per 16 lanes = two exact products added into an int32 lane. The int32 lanes are
  * widened into the int64 even / odd accumulators before they can overflow: every pair-op adds at most
  * 2 wmax vmax in absolute value, so after wint ops of 2^31 / (2 wmax vmax) / ops-per-step steps. */
@@ -95,7 +95,7 @@ static int i16_interval(const P *p, const int64_t *plan, int64_t vmax, int ops)
     const int64_t *fr = plan + plan[H_OFFF];
     int64_t wmax = (int64_t)1 << p->W, a, nsafe;
     const char *e = getenv("CELLSPLIT_NO_I16");
-    if (p->W > 14 || vmax > 32768 || (e != NULL && e[0] == '1')) return 0;
+    if (p->W > 14 || vmax > 32767 || (e != NULL && e[0] == '1')) return 0;
     if (p->kind == CS_LINE)
         for (a = 0; a < p->nangle; a++) if (fr[(size_t)FSLOT * a + F_HMX] > wmax) wmax = fr[(size_t)FSLOT * a + F_HMX];
     if (wmax >= 32768) return 0;
@@ -117,38 +117,41 @@ typedef struct {
     double rf;              /* 2^16 / DW */
 } __attribute__((aligned(64))) AT;
 
+/* the vectors of one angle from its table t (nb <= NBF, 2 <= DW < 2^30); *o was zeroed */
+static void at_one(const P *p, const struct FTs *t, AT *o)
+{
+    int q, j;
+    for (q = 0; q < 16; q++) o->brk[q] = INT32_MAX;
+    for (q = 0; q < t->np; q++) {
+        if (q > 0) o->brk[q - 1] = (int32_t)t->s[q];
+        o->sM[q] = (int32_t)t->s[q];
+        o->sM[q + 4] = (int32_t)t->M[q];
+    }
+    for (j = 1; j < NBF; j++)
+        for (q = 0; q < 4; q++) {
+            int32_t c0 = (int32_t)((int64_t)1 << p->W), c1 = 0, c2 = 0;
+            if (j < t->nb && q < t->np) {
+                const int32_t *c = t->tab + ((size_t)q * (t->nb + 1) + j) * 3;
+                c0 = c[0]; c1 = c[1]; c2 = c[2];
+            }
+            o->c[j - 1][q] = c0; o->c[j - 1][q + 4] = c1; o->c[j - 1][q + 8] = c2;
+        }
+    o->oneW = (int32_t)((int64_t)1 << p->W);
+    o->pw = (p->DW & (p->DW - 1)) == 0 ? __builtin_ctzll((unsigned long long)p->DW) : -1;
+    o->rf = 65536.0 / (double)p->DW;
+}
+
 /* tables for every angle, NULL when the fast paths do not apply (the callers fall back to scalar) */
 static AT *at_make(const P *p)
 {
-    int a, q, j;
+    int a;
     AT *at;
     if (p->ft == NULL || p->DW < 2 || p->DW >= ((int64_t)1 << 30)) return NULL;
     for (a = 0; a < p->nangle; a++) if (p->ft[a].nb > NBF) return NULL;
     at = (AT *)_mm_malloc(sizeof(AT) * (size_t)p->nangle, 64);
     if (at == NULL) return NULL;
     memset(at, 0, sizeof(AT) * (size_t)p->nangle);
-    for (a = 0; a < p->nangle; a++) {
-        const struct FTs *t = p->ft + a;
-        AT *o = at + a;
-        for (q = 0; q < 16; q++) o->brk[q] = INT32_MAX;
-        for (q = 0; q < t->np; q++) {
-            if (q > 0) o->brk[q - 1] = (int32_t)t->s[q];
-            o->sM[q] = (int32_t)t->s[q];
-            o->sM[q + 4] = (int32_t)t->M[q];
-        }
-        for (j = 1; j < NBF; j++)
-            for (q = 0; q < 4; q++) {
-                int32_t c0 = (int32_t)((int64_t)1 << p->W), c1 = 0, c2 = 0;
-                if (j < t->nb && q < t->np) {
-                    const int32_t *c = t->tab + ((size_t)q * (t->nb + 1) + j) * 3;
-                    c0 = c[0]; c1 = c[1]; c2 = c[2];
-                }
-                o->c[j - 1][q] = c0; o->c[j - 1][q + 4] = c1; o->c[j - 1][q + 8] = c2;
-            }
-        o->oneW = (int32_t)((int64_t)1 << p->W);
-        o->pw = (p->DW & (p->DW - 1)) == 0 ? __builtin_ctzll((unsigned long long)p->DW) : -1;
-        o->rf = 65536.0 / (double)p->DW;
-    }
+    for (a = 0; a < p->nangle; a++) at_one(p, p->ft + a, at + a);
     return at;
 }
 
@@ -848,12 +851,35 @@ static void fwd_angle1(const FW *f, const P *p, int a)
     else { FWK(CS_NEAREST) }
 }
 
+/* ---- frames plans (src/cpu/frames_fwd.h) ---- */
+#define VL 16
+AI V fv_load(const int32_t *a) { return _mm512_load_si512((const void *)a); }
+AI V fv_add(V a, V b) { return _mm512_add_epi32(a, b); }
+AI V fv_sub(V a, V b) { return _mm512_sub_epi32(a, b); }
+AI V fv_add64(V a, V b) { return _mm512_add_epi64(a, b); }
+AI int64_t fv_sum64(V a) { return _mm512_reduce_add_epi64(a); }
+/* where z >= b: a + c, a - c, c; else a */
+AI V fv_add_ge(V a, V z, V b, V c) { return _mm512_mask_add_epi32(a, _mm512_cmpge_epi32_mask(z, b), a, c); }
+AI V fv_sub_ge(V a, V z, V b, V c) { return _mm512_mask_sub_epi32(a, _mm512_cmpge_epi32_mask(z, b), a, c); }
+AI V fv_sel_ge(V a, V z, V b, V c) { return _mm512_mask_mov_epi32(a, _mm512_cmpge_epi32_mask(z, b), c); }
+AI V fv_dp(V acc, V w, V x) { return _mm512_dpwssd_epi32(acc, w, x); }
+/* base[idx] in the first n lanes, 0 (and no load) in the others */
+AI V fv_gather(const int32_t *base, V idx, int n)
+{
+    return _mm512_mask_i32gather_epi32(vzero(), (__mmask16)((1u << n) - 1), idx, (const void *)base, 4);
+}
+#include "../cpu/frames_fwd.h"
+
 static int fwd_ok(const P *p, const int64_t *plan)
 {
     const int64_t *fr = plan + plan[H_OFFF];
     int64_t rm = rmax_of(plan, p->kind, p->nangle);
     int a;
-    if (!p->grid || !fits32(p, rm)) return 0;
+    if (!fits32(p, rm)) return 0;
+    if (!p->grid) {
+        for (a = 0; a < p->nangle; a++) if (frm_nv(p, fr + (size_t)FSLOT * a) == 0) return 0;
+        return 1;
+    }
     if (p->kind == CS_JOSEPH) return 1;
     for (a = 0; a < p->nangle; a++) {
         const int64_t *s = fr + (size_t)FSLOT * a;
@@ -1068,7 +1094,7 @@ static int fwd_core(const AT *at, const int64_t *plan, const int32_t *x, int64_t
     size_t nm, nT;
     if (err) return err;
     if (x == NULL || y == NULL) return CS_ERR_ARG;
-    if (p.kind == CS_STRIP_FAST) return at == NULL ? sc_fwd(plan, x, vm, dm, y, nthreads) : fwd_fast(&p, plan, x, y, nthreads, at, vm, dm);
+    if (p.kind == CS_STRIP_FAST && p.grid) return at == NULL ? sc_fwd(plan, x, vm, dm, y, nthreads) : fwd_fast(&p, plan, x, y, nthreads, at, vm, dm);
     if (!fwd_ok(&p, plan)) return sc_fwd(plan, x, vm, dm, y, nthreads);
     cs_tomo2d_bounds(plan, bnd);
     nt = nthr(nthreads);
@@ -1109,7 +1135,9 @@ static int fwd_core(const AT *at, const int64_t *plan, const int32_t *x, int64_t
     }
     {   /* int16 path: ops per line = pairs of the widest window */
         int nvm = 2;
-        if (p.kind != CS_JOSEPH) {
+        if (!p.grid) {
+            for (a = 0; a < p.nangle; a++) { int nv1 = frm_nv(&p, f.fr + (size_t)FSLOT * a); if (nv1 > nvm) nvm = nv1; }
+        } else if (p.kind != CS_JOSEPH) {
             for (a = 0; a < p.nangle; a++) {
                 const int64_t *s = f.fr + (size_t)FSLOT * a;
                 int64_t A = llabs(s[F_CQ]) >= llabs(s[F_SQ]) ? llabs(s[F_CQ]) : llabs(s[F_SQ]);
@@ -1135,6 +1163,7 @@ static int fwd_core(const AT *at, const int64_t *plan, const int32_t *x, int64_t
         }
     }
     f.xm = xm; f.xT = xT;
+    if (!p.grid) { frm_forward(&f, &p, nt); free(xm); free(xT); return 0; }
     #pragma omp parallel for num_threads(nt) schedule(dynamic, 1)
     for (a = 0; a < p.nangle; a++) fwd_angle(&f, &p, a);
     free(xm); free(xT);
@@ -1148,7 +1177,7 @@ int cs_tomo2d_forward(const int64_t *plan, const int32_t *x, int64_t *y, int nth
     AT *at = NULL;
     int err = load(plan, &p);
     if (err) return err;
-    if (p.kind == CS_STRIP_FAST) {
+    if (p.kind == CS_STRIP_FAST && p.grid) {     /* frames: frm_one makes them */
         if ((err = ft_make(&p)) != 0) return err;
         at = at_make(&p);
     }
@@ -1164,7 +1193,7 @@ int cs_tomo2d_forward_masked(const int64_t *plan, const int32_t *x, const uint8_
     AT *at = NULL;
     int err = load(plan, &p);
     if (err) return err;
-    if (p.kind == CS_STRIP_FAST) {
+    if (p.kind == CS_STRIP_FAST && p.grid) {     /* frames: frm_one makes them */
         if ((err = ft_make(&p)) != 0) return err;
         at = at_make(&p);
     }

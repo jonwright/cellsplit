@@ -59,7 +59,7 @@ def problems(full, kinds):
     for n0, n1, na in sizes:
         m = max(n0, n1)
         for kind in kinds:
-            for G, W, width in ((24, 24, 1.0), (24, 14, 1.0), (20, 12, 0.5), (22, 14, 2.3)):
+            for G, W, width in ((24, 24, 1.0), (24, 14, 1.0), (20, 12, 0.5), (22, 14, 2.3), (22, 14, 6.0)):
                 if kind == 4 and W > 14:
                     continue
                 if n0 >= 1024 and width != 1.0:
@@ -114,7 +114,7 @@ def run(cpu, gpu, full=False, kinds=range(5)):
             plans.append(q)
         bx, by = cpu.bounds(p)
         vm, dm = grain(c.n0, c.n1), (rs.rand(p.nrow) < 0.3).astype(np.uint8)
-        for k, (bigx, bigy) in enumerate(((min(bx, 300), min(by, 300)), (bx, by))):
+        for k, (bigx, bigy) in enumerate(((min(bx, 300), min(by, 300)), (min(bx, 32768), min(by, 32768)), (bx, by))):
             pl = plans[k % len(plans)]             # the plan of either module on all of them
             x, y = rand_in(rs, p.nvox, bigx), rand_in(rs, p.nrow, bigy)
             f = compare(who, pl, "forward_rc", (x,), p.nrow, ctx)
