@@ -52,12 +52,11 @@ cross checks that they match.
 - API: cs_version, cs_isa, cs_tomo2d_shape, cs_powder1d_shape, CS_ERR_DEVICE;
   cs_powder1d_plan takes nthreads.
 
-CPU forward on frames plans walks along the ray (round 18): O(n) per frame.
-back on frames plans still visits all n^2 voxels per frame, on CPU and CUDA, and
-is now 50-170 times slower than forward on the CPU: the next thing to do for pencil-beam
-reconstruction. Idea, one writer per voxel kept: frames that walk rows add into
-x, a thread owning a band of rows; frames that walk columns add into a
-transposed copy, a thread owning a band of columns; then add the two.
+forward and back on frames plans visit only the voxels near each ray, on CPU
+and CUDA (rounds 18 and 19). Left there: beams wider than about 10 voxels use
+slower CPU code (forward: portable, one thread; back: all n^2 voxels per frame);
+the strip_fast tables for CUDA are made on one CPU thread (65536 frames: back
+33 ms, of which the kernels 6; strip 14 ms).
 
 To do: wheels for other machines (manylinux container, CI), device arrays (each
 CUDA call copies its input and output between host and GPU), aarch64 / ppc64le

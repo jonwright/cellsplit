@@ -851,7 +851,7 @@ static void fwd_angle1(const FW *f, const P *p, int a)
     else { FWK(CS_NEAREST) }
 }
 
-/* ---- frames plans (src/cpu/frames_fwd.h) ---- */
+/* ---- frames plans (src/cpu/frames.h) ---- */
 #define VL 16
 AI V fv_load(const int32_t *a) { return _mm512_load_si512((const void *)a); }
 AI V fv_add(V a, V b) { return _mm512_add_epi32(a, b); }
@@ -868,7 +868,47 @@ AI V fv_gather(const int32_t *base, V idx, int n)
 {
     return _mm512_mask_i32gather_epi32(vzero(), (__mmask16)((1u << n) - 1), idx, (const void *)base, 4);
 }
-#include "../cpu/frames_fwd.h"
+/* dst[idx[i] + j] += wj[i] y for the first n lanes i (lanes are different lines: no two write the same element) */
+AI void fv_a4(int64_t *d, __m256i v) { _mm256_storeu_si256((__m256i *)d, _mm256_add_epi64(_mm256_loadu_si256((const __m256i *)d), v)); }
+AI void fv_a2(int64_t *d, __m128i v) { _mm_storeu_si128((__m128i *)d, _mm_add_epi64(_mm_loadu_si128((const __m128i *)d), v)); }
+#define A4(l, v) if ((l) < n) fv_a4(dst + ix[l], v)
+#define A2(l, v) if ((l) < n) fv_a2(dst + ix[l], v)
+AI void fv_add4(int64_t *dst, V idx, V w0, V w1, V w2, V w3, V y, int n)
+{
+    const V lo = _mm512_setr_epi64(0, 1, 8, 9, 2, 3, 10, 11), hi = _mm512_setr_epi64(4, 5, 12, 13, 6, 7, 14, 15);
+    int32_t ix[16] __attribute__((aligned(64)));
+    int o;
+    _mm512_store_si512((void *)ix, idx);
+    for (o = 0; o < 2; o++) {               /* even lanes, odd lanes */
+        V p0 = _mm512_mul_epi32(w0, y), p1 = _mm512_mul_epi32(w1, y), p2 = _mm512_mul_epi32(w2, y), p3 = _mm512_mul_epi32(w3, y);
+        V a = _mm512_unpacklo_epi64(p0, p1), b = _mm512_unpacklo_epi64(p2, p3), t;
+        t = _mm512_permutex2var_epi64(a, lo, b); A4(o, _mm512_castsi512_si256(t)); A4(o + 4, _mm512_extracti64x4_epi64(t, 1));
+        t = _mm512_permutex2var_epi64(a, hi, b); A4(o + 8, _mm512_castsi512_si256(t)); A4(o + 12, _mm512_extracti64x4_epi64(t, 1));
+        a = _mm512_unpackhi_epi64(p0, p1); b = _mm512_unpackhi_epi64(p2, p3);
+        t = _mm512_permutex2var_epi64(a, lo, b); A4(o + 2, _mm512_castsi512_si256(t)); A4(o + 6, _mm512_extracti64x4_epi64(t, 1));
+        t = _mm512_permutex2var_epi64(a, hi, b); A4(o + 10, _mm512_castsi512_si256(t)); A4(o + 14, _mm512_extracti64x4_epi64(t, 1));
+        w0 = _mm512_srli_epi64(w0, 32); w1 = _mm512_srli_epi64(w1, 32); w2 = _mm512_srli_epi64(w2, 32); w3 = _mm512_srli_epi64(w3, 32);
+    }
+}
+AI void fv_add2(int64_t *dst, V idx, V w0, V w1, V y, int n)
+{
+    int32_t ix[16] __attribute__((aligned(64)));
+    int o, h;
+    _mm512_store_si512((void *)ix, idx);
+    for (o = 0; o < 2; o++) {
+        V p0 = _mm512_mul_epi32(w0, y), p1 = _mm512_mul_epi32(w1, y);
+        for (h = 0; h < 2; h++) {
+            V a = h ? _mm512_unpackhi_epi64(p0, p1) : _mm512_unpacklo_epi64(p0, p1);
+            const int l = o + 2 * h;
+            A2(l, _mm512_castsi512_si128(a)); A2(l + 4, _mm512_extracti64x2_epi64(a, 1));
+            A2(l + 8, _mm512_extracti64x2_epi64(a, 2)); A2(l + 12, _mm512_extracti64x2_epi64(a, 3));
+        }
+        w0 = _mm512_srli_epi64(w0, 32); w1 = _mm512_srli_epi64(w1, 32);
+    }
+}
+#undef A4
+#undef A2
+#include "../cpu/frames.h"
 
 static int fwd_ok(const P *p, const int64_t *plan)
 {
@@ -1208,6 +1248,7 @@ int cs_tomo2d_back(const int64_t *plan, const int32_t *y, int64_t *x, int nthrea
     AT *at = NULL;
     int err = load(plan, &p);
     if (err) return err;
+    if (!p.grid && fwd_ok(&p, plan)) return frm_back(&p, plan, y, x, nthreads, NULL, NULL);
     if (p.kind == CS_STRIP_FAST) {
         if ((err = ft_make(&p)) != 0) return err;
         at = at_make(&p);
@@ -1224,6 +1265,7 @@ int cs_tomo2d_back_masked(const int64_t *plan, const int32_t *y, const uint8_t *
     AT *at = NULL;
     int err = load(plan, &p);
     if (err) return err;
+    if (!p.grid && fwd_ok(&p, plan)) return frm_back(&p, plan, y, x, nthreads, vmask, dmask);
     if (p.kind == CS_STRIP_FAST) {
         if ((err = ft_make(&p)) != 0) return err;
         at = at_make(&p);

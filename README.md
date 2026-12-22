@@ -36,8 +36,10 @@ sino = plan.to_float(plan.forward(xi), scale)
   back to the CPU. `cellsplit.cuda_status()` says why it is not available.
 - The CPU code picks AVX-512, AVX2 or portable C; `CELLSPLIT_ISA=scalar|avx2|avx512`
   forces one. The portable code is single-threaded.
-- Pencil-beam scans (`frames_plan`): `forward` walks only along each ray, so it
-  costs far less than `back`, which visits every voxel for every frame.
+- Pencil-beam scans (`frames_plan`): `forward` and `back` visit only the voxels
+  near each ray, on the CPU and on CUDA. Frames can come in any order. `strip_fast`
+  gains little there (CPU `forward` up to 25%, otherwise nothing) and is slower
+  than `strip` on CUDA.
 - Kinds: `strip` (exact area), `strip_fast` (within 2^-12 of it at W = 14, its maximum),
   `line`, `joseph`, `nearest`.
 - `cellsplit.powder_plan` builds 1D powder matrices in the layouts

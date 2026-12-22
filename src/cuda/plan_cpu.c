@@ -28,12 +28,18 @@ int cs_cuda_fast_tables(const int64_t *plan, int NBT, int32_t *out)
     int a, e, q, c, err = load(plan, &p), nbmax = 0;
     if (err) return err;
     if (p.kind != CS_STRIP_FAST) return CS_ERR_ARG;
-    if ((err = ft_make(&p)) != 0) return err;
-    for (a = 0; a < p.nangle; a++) {
-        const struct FTs *t = p.ft + a;
-        int32_t *o;
-        if (t->nb > nbmax) nbmax = t->nb;
-        if (out == NULL) continue;
+    if (out == NULL) {
+        for (a = 0; a < p.nangle; a++) {
+            int64_t nb = 2 * p.fr[(size_t)FSLOT * a + F_R] / p.DW + 2;      /* as ft_one */
+            if (nb > nbmax) nbmax = (int)(nb > INT_MAX ? INT_MAX : nb);
+        }
+        return nbmax;
+    }
+    for (a = 0; a < p.nangle; a++) {         /* NBT <= 8 >= the bins of every angle: fast_ok */
+        struct FTs one, *t = &one;
+        int32_t buf[FT_LEN(8)], *o;
+        if (2 * p.fr[(size_t)FSLOT * a + F_R] / p.DW + 2 > 8) return CS_ERR_UNSUPPORTED;
+        ft_one(&p, a, t, buf);
         o = out + (size_t)12 * NBT * a;
         memset(o, 0, sizeof(int32_t) * 12 * (size_t)NBT);
         for (q = 0; q < 3; q++) o[q] = INT32_MAX;
@@ -48,6 +54,5 @@ int cs_cuda_fast_tables(const int64_t *plan, int NBT, int32_t *out)
                 for (c = 0; c < 3; c++) o[12 * e + 4 * c + q] = v[c];
             }
     }
-    ft_free(&p);
-    return out == NULL ? nbmax : 0;
+    return 0;
 }

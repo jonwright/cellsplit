@@ -5,6 +5,7 @@ or NULL. Values outside the masks are set beyond the input bound: they must
 be ignored (no CS_ERR_RANGE, no effect)."""
 import numpy as np
 from common import cases, fixed_cases, ncases, rand_in, script_main, CSError
+from gate_operator import frames_cases
 
 CS_ERR_UNSUPPORTED = -4
 
@@ -22,7 +23,7 @@ def run(be, full=False):
     n = ncases(80 if full else 25)
     rs = np.random.RandomState(10)
     ncase = ndecl = 0
-    for i, c in enumerate(fixed_cases() + cases(5005, n)):
+    for i, c in enumerate(fixed_cases() + cases(5005, n) + frames_cases()):
         M = np.array(c.ref(), dtype=object)
         p = c.plan(be)
         bx, by = be.bounds(p)

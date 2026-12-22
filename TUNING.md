@@ -563,10 +563,10 @@ back on a tiny box has few blocks (splitting angles would need a reduction).
 
 Before: strip, line, joseph and nearest fell back to scalar_inc on one thread,
 and strip_fast scattered every voxel, so every frame visited all n^2 voxels to
-fill one bin. Now src/cpu/frames_fwd.h (shared by avx2 and avx512) walks the
+fill one bin. Now src/cpu/frames.h (shared by avx2 and avx512) walks the
 lines of the volume along the ray and takes the 2-16 voxels per line the bin can
 reach; lanes = consecutive lines of one frame, x by gathers, one OpenMP task per
-32 frames. scalar_inc has the same walk (frame_sum). The strip_fast tables are
+32 frames. scalar_inc has the same walk (frame_walk). The strip_fast tables are
 made per frame on the stack, not for all frames in advance.
 
 EPYC 9454, forward, ms, best of 3, bench/bench_frames.py (n steps of dty x 32
@@ -590,3 +590,46 @@ Found on the way: the int16 paths of avx2 and avx512 (W <= 14; joseph and
 nearest; forward and back; grid plans too) accepted |value| = 32768, but +32768
 is not an int16, so exactly that value gave wrong sums. The limit is now 32767;
 gate_operator and gate_cross test it.
+
+## Round 19: back of pencil-beam scans (frames plans), CPU and CUDA, 2026-12-22
+
+Before: every voxel looped over all frames, on CPU and CUDA: n^2 per frame.
+
+CPU (src/cpu/frames.h, frm_back): the walk of forward (same code, frm_walk),
+adding w y instead of summing w x. Lanes are different lines, so no two lanes
+write the same voxel; the up to 4 neighbours on a line are written by one 256
+bit load-add-store after a transpose (no scatter instructions). Frames that walk
+rows add into a padded copy of x, the others into a padded transposed copy; a
+thread owns a band of at most 64 lines of one copy and does all the frames there.
+That is one writer per element, and the band stays in L2, so the order of the
+frames hardly matters. Then x = copy + copy' in the masks. Bands of 32, 64, 128:
+equal within noise on 8 and 48 threads, 32 slower on one (n = 2048, joseph, 407 /
+299 / 260 ms). Huge pages for the copies: joseph 85 -> 63 ms on 8 threads, 46 ->
+28 on 48. The walk now also skips lines whose beam misses the box of the mask.
+
+CUDA (back_frames_kernel): coarse tiles of 128^2 voxels get one bit per frame that
+can reach them; each 8^2 tile tests the frames of its coarse tile; each voxel
+sums over those left. The tests are single precision with a margin, the weights
+exact. Kernel ms, n = 2048, 65536 frames, strip: tiles 16/128 9.4, 16/64 9.8,
+8/64 6.9, 8/128 6.5. Without the coarse step (tiles of 16)
+37 with the copies, against 13 for 16/128.
+1048576 frames: 127 ms (148 with the copies).
+
+Package: outputs from np.empty, not np.zeros. numpy asks for huge pages only for
+the first; a fresh 32 MB output cost 20 ms of page faults.
+
+EPYC 9454 + L40S, back, ms, best of 3, bench/bench_frames.py as in round 18:
+
+| n | frames | kind | before, 1 / 8 thr | now, 1 / 8 / 48 thr | CUDA before | CUDA now |
+|---|---|---|---|---|---|---|
+| 256 | 8192 | strip | 1469 / 184 | 10.4 / 2.7 / 1.8 | 14.7 | 0.6 |
+| 256 | 8192 | joseph | - / 68 | 4.1 / 1.4 / 0.8 | 2.6 | 0.5 |
+| 1024 | 32768 | strip | not run | 169 / 29 / 12.4 | 184 | 3.1 |
+| 2048 | 65536 | strip | not run | 680 / 113 / 38 | 1302 | 14 |
+| 2048 | 65536 | strip_fast | not run | 668 / 120 / 38 | 714 | 33 |
+| 2048 | 65536 | joseph | not run | 283 / 78 / 25 | 295 | 11 |
+
+Random order, n = 2048, 8 threads: strip 136, joseph 127. Portable code, one
+thread, n = 256: strip 38, joseph 31. Six planted bugs (box, mirrored lines,
+bands, both reach tests, sets of frames) all fail the gates; the last one only
+the new case of 140000 frames in gate_cross.

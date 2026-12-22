@@ -105,7 +105,7 @@ class Plan(object):
     def forward(self, x, vmask=None, dmask=None, backend="cpu", nthreads=0):
         """y = A x: int64, shape data_shape, in units of 2^-W. Only voxels in vmask
         contribute; rows outside dmask are 0. nthreads (CPU): 0 = OpenMP default."""
-        y = np.zeros(self._nr, np.int64)
+        y = np.empty(self._nr, np.int64)        # all of it is written, or check() raises
         check(native(backend).forward(self.buf, _ints(x, self._nv, "x"), _mask(vmask, self._nv, "vmask"),
                                       _mask(dmask, self._nr, "dmask"), y, nthreads), "forward (%s)" % backend)
         return y.reshape(self.data_shape)
@@ -113,7 +113,7 @@ class Plan(object):
     def back(self, y, vmask=None, dmask=None, backend="cpu", nthreads=0):
         """x = A^T y: int64, shape of the volume, in units of 2^-W. The exact
         transpose of forward, with the same masks."""
-        x = np.zeros(self._nv, np.int64)
+        x = np.empty(self._nv, np.int64)        # as above; empty: huge pages, zeros: not (20 ms at 2048^2)
         check(native(backend).back(self.buf, _ints(y, self._nr, "y"), _mask(vmask, self._nv, "vmask"),
                                    _mask(dmask, self._nr, "dmask"), x, nthreads), "back (%s)" % backend)
         return x.reshape(self.shape)

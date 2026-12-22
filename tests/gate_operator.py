@@ -11,7 +11,7 @@ CS_ERR_UNSUPPORTED = -4
 
 def frames_cases():
     """Pencil beams through a volume of more lines than two vectors (the walk along the ray,
-    src/cpu/frames_fwd.h): row and column rays, both directions, ties; beams narrower than a voxel,
+    src/cpu/frames.h): row and column rays, both directions, ties; beams narrower than a voxel,
     many voxels wide, wider than the vector path takes; a mask; beams that graze or miss the volume."""
     n0, n1 = 37, 41
     th = [0.0, math.pi / 4, math.pi / 2, math.pi, 0.2, 1.3, 1.9, 2.9, 3.7, 4.4, 5.1, 6.1, 0.7, 2.3]

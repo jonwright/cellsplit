@@ -508,9 +508,9 @@ static inline int64_t chv(int64_t s2, int64_t R2, int64_t r2, int64_t mn, int64_
         } \
     } while (0)
 
-/* A frame of a frames plan: one bin [E0, E0 + DW). Visits only the lines (rows if |Cq| >= |Sq|, else columns) and
+/* A frame of a frames plan: one bin [E0, E0 + DW). The sum of w x, or with xo: xo += w yv. Visits only the lines (rows if |Cq| >= |Sq|, else columns) and
  * on them the voxels with a position in [lo, hi], outside which the weight is 0. */
-static int64_t frame_sum(const P *p, const Fr *f, const int32_t *x)
+static int64_t frame_walk(const P *p, const Fr *f, const int32_t *x, int64_t *xo, int64_t yv)
 {
     const int rows = llabs(f->Cq) >= llabs(f->Sq), nl = rows ? p->n0 : p->n1, nc = rows ? p->n1 : p->n0;
     const int64_t sc = rows ? 2 * f->Cq : -2 * f->Sq, sl = rows ? -2 * f->Sq : 2 * f->Cq;    /* step along / between lines */
@@ -526,7 +526,9 @@ static int64_t frame_sum(const P *p, const Fr *f, const int32_t *x)
         if (c1 > nc - 1) c1 = nc - 1;
         for (c = c0, t += c0 * sc; c <= c1; c++, t += sc) {
             int64_t v = l * vl + c * vc;
-            if (p->mask[v]) sum += weight(p, f, t, 0) * (int64_t)x[v];
+            if (!p->mask[v]) continue;
+            if (xo) xo[v] += weight(p, f, t, 0) * yv;
+            else sum += weight(p, f, t, 0) * (int64_t)x[v];
         }
     }
     return sum;
@@ -548,7 +550,7 @@ static int forward_i(const P *pp, const int64_t *plan, const int32_t *x, int64_t
     for (a = 0; a < p.nangle; a++) {
         int64_t *ya = y + (size_t)a * p.ndet;
         getfr(&p, a, &f);
-        if (!p.grid) { y[a] = frame_sum(&p, &f, x); continue; }
+        if (!p.grid) { y[a] = frame_walk(&p, &f, x, NULL, 0); continue; }
         for (k = 0; k < p.ndet; k++) ya[k] = 0;
         if (p.kind == CS_NEAREST || p.kind >= CS_JOSEPH) {
         for (r = 0; r < p.n0; r++) {
@@ -614,6 +616,11 @@ static int back_i(const P *pp, const int64_t *plan, const int32_t *y, int64_t *x
     for (i = 0; i < p.nrow; i++) {
         int64_t yv = y[i];
         if (yv > bnd[1] || yv < -bnd[1]) return CS_ERR_RANGE;
+    }
+    if (!p.grid) {
+        memset(x, 0, sizeof(int64_t) * (size_t)p.n0 * p.n1);
+        for (a = 0; a < p.nangle; a++) { getfr(&p, a, &f); if (y[a]) frame_walk(&p, &f, NULL, x, y[a]); }
+        return 0;
     }
     for (r = 0; r < p.n0; r++) {
         int64_t *xr = x + (size_t)r * p.n1;

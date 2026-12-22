@@ -55,6 +55,10 @@ class Gpu(object):
 
 def problems(full, kinds):
     rs = np.random.RandomState(17)
+    for kind in kinds:      # a long scan: more than one set of frames in back (CUDA 131072, cpu strip_fast 16384)
+        nf = 140000
+        yield Case(geom="frames", n0=37, n1=150, kind=kind, G=24, W=14, width=1.0, mask=None,
+                   theta=rs.uniform(0, 2 * math.pi, nf), dty=rs.uniform(-80, 80, nf))
     sizes = [(96, 131, 90), (200, 157, 180)] + ([(640, 512, 700), (1024, 1024, 1024)] if full else [])
     for n0, n1, na in sizes:
         m = max(n0, n1)
@@ -67,7 +71,7 @@ def problems(full, kinds):
                 base = dict(n0=n0, n1=n1, kind=kind, G=G, W=W, width=width)
                 th = np.linspace(0, math.pi, na, endpoint=False) + 0.1 * (kind % 2)
                 yield Case(geom="grid", theta=th, ndet=int(1.1 * m / width), mask=None, **base)
-                nf = 4 * na if na < 500 else na        # CPU forward on frames is one thread (fwd_ok)
+                nf = 4 * na if na < 500 else na
                 yield Case(geom="frames", theta=rs.uniform(0, 2 * math.pi, nf), dty=rs.uniform(-0.6, 0.6, nf) * m,
                            mask=(rs.rand(n0 * n1) < 0.7).astype(np.uint8), **base)
 

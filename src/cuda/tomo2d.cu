@@ -2,7 +2,8 @@
  * of src/scalar_inc/tomo2d.c (forward and back renamed cpu_*, see the Makefile; the CPU operators are unused). The weights are
  * the oracle's integer arithmetic, so results are bit-identical to the CPU.
  * forward: one thread per matrix row, gathers over the voxels of its strip, one int64 register.
- * back: one thread per voxel, loops over the angles, one int64 register. No atomics. */
+ * back: one thread per voxel, loops over the angles (frames plans: those that reach its tile), one int64 register.
+ * No atomics. */
 #include <cuda_runtime.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -896,6 +897,110 @@ __global__ void __launch_bounds__(BQ * BR) back_fast_kernel(Pd p, const int32_t 
     }
 }
 
+/* ---- back of frames plans (pencil beams: one bin per frame) ----
+ * A frame reaches few of the voxels. Step 1: one bit per frame and coarse tile of FCO x FCO voxels, set if the beam can
+ * reach the tile. Step 2: every fine tile of FQ x FQ voxels tests the frames of its coarse tile, 32 of them per thread
+ * (one word of bits); then every thread sums over the frames that are left for its voxel. The tests use 16 byte records
+ * in single precision, with a margin far above the rounding: a frame too many costs time, the weights are the exact
+ * ones. Frames are done in sets (nf from f0), so that the bits stay small. One writer per voxel, no atomics. */
+#ifndef FQ
+#define FQ 8
+#endif
+#ifndef FCO
+#define FCO 128                  /* a multiple of FQ */
+#endif
+#define FQN (FQ * FQ)            /* a multiple of 32: full warps */
+
+/* rec = (cos, sin, bin centre, reach) in voxels; reach < 0: never (y = 0 or not selected). fast: STRIP_FAST, whose
+ * weights lie in E0 + R - nb DW .. E0 + R + DW; the others in E0 - R .. E0 + DW + R (JOSEPH: mx, within it) */
+__global__ void frec_kernel(Pd p, const int32_t *y, float4 *rec, int joseph, int fast)
+{
+    int a = blockIdx.x * blockDim.x + threadIdx.x;
+    if (a >= p.nangle) return;
+    const int64_t *s = p.fr + (size_t)FSLOT * a;
+    const double u = 1.0 / (double)((int64_t)1 << p.G), half = 0.5 * p.DW;
+    double c = 2.0 * s[F_CQ] * u, si = 2.0 * s[F_SQ] * u, e = (s[F_E0] + half) * u, h = half + s[F_R];
+    if (joseph) h = half + s[F_MX];
+    if (fast) h = max(half + s[F_R], (double)(2 * s[F_R] / p.DW + 2) * p.DW - s[F_R] + half);
+    h = h * u + 0.5 * (FQ - 1) * (fabs(c) + fabs(si)) + 1e-3 + 2e-6 * (fabs(e) + (fabs(c) + fabs(si)) * (p.n0 + p.n1));
+    if (y[a] == 0 || (p.dm && !p.dm[a])) h = -1e30;
+    rec[a] = make_float4((float)c, (float)si, (float)e, (float)h);
+}
+
+/* the bits of frames a .. a + 31 (of cand, below na) whose beam crosses the tile with centre (xc, yc); more: added reach */
+__device__ __forceinline__ uint32_t cross32(const float4 *rec, int a, int na, uint32_t cand, float xc, float yc, float more)
+{
+    uint32_t h = 0;
+    for (; cand; cand &= cand - 1) {
+        const int b = __ffs(cand) - 1;
+        if (a + b >= na) break;
+        const float4 q = rec[a + b];
+        if (fabsf(xc * q.x + yc * q.y - q.z) <= q.w + more * (fabsf(q.x) + fabsf(q.y))) h |= 1u << b;
+    }
+    return h;
+}
+
+/* bits[tile * nw + w]: frames f0 + 32 w ..; gx: coarse tiles along a row */
+__global__ void coarse_kernel(Pd p, const float4 *rec, int f0, int nf, int nw, int gx, int64_t n, uint32_t *bits)
+{
+    const int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const int t = (int)(i / nw), w = (int)(i - (int64_t)t * nw);
+    const float xc = p.bc0 + (t % gx) * FCO + 0.5f * (FCO - 1) - 0.5f * (p.n1 - 1);
+    const float yc = 0.5f * (p.n0 - 1) - (p.br0 + (t / gx) * FCO) - 0.5f * (FCO - 1);
+    bits[i] = cross32(rec, f0 + 32 * w, f0 + nf, 0xffffffffu, xc, yc, 0.5f * (FCO - FQ));
+}
+
+template <int KIND, bool SM, int NB>
+__device__ __forceinline__ int64_t back_frame(const Pd &p, int a, int64_t X, int64_t Y, const int32_t *y)
+{
+    const int64_t *s = p.fr + (size_t)FSLOT * a;
+    const int64_t d = s[F_E0] - X * s[F_CQ] - Y * s[F_SQ], R = s[KIND == CS_JOSEPH ? F_MX : F_R];     /* d = e0 - t */
+    if (KIND == CS_STRIP_FAST) {
+        const int64_t m = d + R;                       /* as fwd_fast */
+        if (m <= -p.DW || m > (NB - 1) * p.DW) return 0;
+        const int32_t *tb = p.tab + (size_t)12 * NB * a;
+        int q; uint32_t rem;
+        if (p.us >= 0) split<true>(p, (uint32_t)(NB * p.DW - m), q, rem); else split<false>(p, (uint32_t)(NB * p.DW - m), q, rem);
+        return (int64_t)fweight<NB>(p, tb, rem, NB - q) * y[a];
+    }
+    if (d > R || d < -p.DW - R) return 0;              /* weight 0; the others fit int32 */
+    const Fc f = getf<KIND>(p, a);
+    return (int64_t)(int32_t)wgt<KIND, SM>(p, f, (int32_t)d) * y[a];
+}
+
+template <int KIND, bool SM, int NB>
+__global__ void __launch_bounds__(FQN) back_frames_kernel(Pd p, const float4 *rec, int f0, int nf, int nw, int gx,
+                                                          const uint32_t *bits, const int32_t *y, int64_t *x)
+{
+    __shared__ uint32_t hit[FQN], some[FQN / 32];      /* bits of 32 frames; which words of hit are not 0 */
+    const int c0 = p.bc0 + blockIdx.x * FQ, r0 = p.br0 + blockIdx.y * FQ, c = c0 + threadIdx.x, r = r0 + threadIdx.y;
+    const int tid = threadIdx.y * FQ + threadIdx.x;
+    const bool act = r < p.n0 && c < p.n1 && p.mask[(size_t)r * p.n1 + c];
+    const int64_t X = 2 * c - (p.n1 - 1), Y = (p.n0 - 1) - 2 * r;
+    const float xc = c0 + 0.5f * (FQ - 1) - 0.5f * (p.n1 - 1), yc = 0.5f * (p.n0 - 1) - r0 - 0.5f * (FQ - 1);
+    int64_t sum = 0;
+    if (!__syncthreads_or(act)) return;
+    bits += (size_t)(blockIdx.y / (FCO / FQ) * gx + blockIdx.x / (FCO / FQ)) * nw;
+    for (int w0 = 0; w0 < nw; w0 += FQN) {
+        const int w = w0 + tid;
+        const uint32_t h = w < nw ? cross32(rec, f0 + 32 * w, f0 + nf, bits[w], xc, yc, 0.0f) : 0;
+        const uint32_t b = __ballot_sync(0xffffffffu, h != 0);
+        __syncthreads();                               /* the others are done with the last set */
+        hit[tid] = h;
+        if ((tid & 31) == 0) some[tid / 32] = b;
+        __syncthreads();
+        if (!act) continue;
+        for (int g = 0; g < FQN / 32; g++)
+            for (uint32_t m = some[g]; m; m &= m - 1) {
+                const int k = 32 * g + __ffs(m) - 1;
+                for (uint32_t q = hit[k]; q; q &= q - 1)
+                    sum += back_frame<KIND, SM, NB>(p, f0 + 32 * (w0 + k) + __ffs(q) - 1, X, Y, y);
+            }
+    }
+    if (act) x[(size_t)r * p.n1 + c] += sum;
+}
+
 /* ---- host ---- */
 
 struct Host {
@@ -1023,6 +1128,8 @@ static int run(const int64_t *plan, const void *in, void *out, int fwd, const ui
     cudaEvent_t e0, e1, e2;
     int nbf;
     int32_t *dyp = NULL, *dtab = NULL, *htab = NULL;
+    float4 *drec = NULL;
+    uint32_t *dbits = NULL;
     int NBT = 0;
     float ms = 0, ms0 = 0;
     Pd p;
@@ -1128,6 +1235,35 @@ static int run(const int64_t *plan, const void *in, void *out, int fwd, const ui
         else if (h.kind == CS_JOSEPH) fwd_kernel<CS_JOSEPH><<<fg, FBS>>>(p, dxm, dxT, dout);
         else fwd_kernel<CS_NEAREST><<<fg, FBS>>>(p, dxm, dxT, dout);
         if (dm) dmzero_kernel<int64_t><<<(unsigned)((nout + 255) / 256), 256>>>(dout, ddm, nout);
+    } else if (!h.grid) {
+        const dim3 bg((box[3] - box[2] + FQ) / FQ, (box[1] - box[0] + FQ) / FQ), bb(FQ, FQ);
+        const int64_t *fr = plan + plan[H_OFFF];
+        bool sm = true;
+        for (i = 0; i < h.nangle; i++) if ((fr[FSLOT * i + F_RMN] | fr[FSLOT * i + F_RMX]) >> 32) sm = false;
+        if ((ret = dalloc(&drec, sizeof(float4) * (size_t)h.nangle)) != 0) goto done;
+        cudaMemset(dout, 0, sizeof(int64_t) * (size_t)nout);
+        frec_kernel<<<(unsigned)((h.nangle + 255) / 256), 256>>>(p, din, drec, h.kind == CS_JOSEPH, h.kind == CS_STRIP_FAST);
+        cudaEventRecord(e2);
+        const int gx = (box[3] - box[2] + FCO) / FCO, gt = gx * ((box[1] - box[0] + FCO) / FCO);
+        int64_t set = ((int64_t)1 << 27) / gt / 8192 * 8192;       /* frames per set: at most 131072, 16 MB of bits */
+        if (set > 131072) set = 131072;
+        if (set < 8192) set = 8192;
+        if (set > h.nangle) set = h.nangle;
+        if ((ret = dalloc(&dbits, sizeof(uint32_t) * (size_t)((set + 31) / 32) * gt)) != 0) goto done;
+        for (int64_t f0 = 0; f0 < h.nangle; f0 += set) {
+            const int nf = (int)(h.nangle - f0 < set ? h.nangle - f0 : set), nw = (nf + 31) / 32;
+            coarse_kernel<<<(unsigned)(((int64_t)nw * gt + 255) / 256), 256>>>(p, drec, (int)f0, nf, nw, gx, (int64_t)nw * gt, dbits);
+#define BFR(K, SMV, NBV) back_frames_kernel<K, SMV, NBV><<<bg, bb>>>(p, drec, (int)f0, nf, nw, gx, dbits, din, dout)
+#define BFS(K) do { if (sm) BFR(K, true, 1); else BFR(K, false, 1); } while (0)
+            if (h.kind == CS_STRIP) BFS(CS_STRIP);
+            else if (h.kind == CS_LINE) BFS(CS_LINE);
+            else if (h.kind == CS_NEAREST) BFR(CS_NEAREST, true, 1);
+            else if (h.kind == CS_JOSEPH) BFR(CS_JOSEPH, false, 1);
+            else if (NBT == 2) BFR(CS_STRIP_FAST, false, 2);
+            else if (NBT == 3) BFR(CS_STRIP_FAST, false, 3);
+            else if (NBT == 4) BFR(CS_STRIP_FAST, false, 4);
+            else BFR(CS_STRIP_FAST, false, 8);
+        }
     } else if (nbf > 0) {
 #define BK1(IV, PV, ...) { const bool I = IV, P = PV; __VA_ARGS__<<<bg, bb>>>(p, dyp, dout); }
 #define BK(...) do { if (p.wint) { if (p.us >= 0) BK1(true, true, __VA_ARGS__) else BK1(true, false, __VA_ARGS__) } \
@@ -1173,7 +1309,7 @@ static int run(const int64_t *plan, const void *in, void *out, int fwd, const ui
     if (cudaGetLastError() != cudaSuccess) { ret = CS_ERR_DEVICE; goto done; }
     if (cudaMemcpy(out, dout, sizeof(int64_t) * nout, cudaMemcpyDeviceToHost) != cudaSuccess) { cudaGetLastError(); ret = CS_ERR_DEVICE; }
 done:
-    free(htab); free(mlist); free(emask); cudaFree(ddm); cudaFree(dlist); cudaFree(dtab); cudaFree(dyp); cudaFree(dxm); cudaFree(dxT); cudaFree(dfr); cudaFree(dmask); cudaFree(din); cudaFree(dout);
+    free(htab); free(mlist); free(emask); cudaFree(ddm); cudaFree(drec); cudaFree(dbits); cudaFree(dlist); cudaFree(dtab); cudaFree(dyp); cudaFree(dxm); cudaFree(dxT); cudaFree(dfr); cudaFree(dmask); cudaFree(din); cudaFree(dout);
     return ret;
 }
 
