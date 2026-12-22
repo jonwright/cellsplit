@@ -371,6 +371,17 @@ int cs_tomo2d_plan_frames_q(int64_t *plan, size_t plan_len, int n0, int n1, cons
                      1, width, kind, G, W);
 }
 
+int cs_tomo2d_shape(const int64_t *plan, int64_t *shape)
+{
+    P p;
+    int err = load(plan, &p);
+    if (err) return err;
+    if (shape == NULL) return CS_ERR_ARG;
+    shape[0] = p.n0; shape[1] = p.n1; shape[2] = p.nrow; shape[3] = p.nangle;
+    shape[4] = p.ndet; shape[5] = p.kind; shape[6] = p.G; shape[7] = p.W;
+    return 0;
+}
+
 int cs_tomo2d_bounds(const int64_t *plan, int64_t *bounds)
 {
     P p;

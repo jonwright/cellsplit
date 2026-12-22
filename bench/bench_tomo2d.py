@@ -11,7 +11,7 @@ Problems (--problems, default grid):
   roi:  grid plan, volume N x N with a 64 x 64 square mask in the middle, angles = N, det = N.
 Kinds strip, line, nearest; nthreads = 1 and 0 (= all, the implementation's default). Plan build is
 not timed. Each JSON line has "problem" (the type above) and "problem_desc" (text).
-Backend: CELLSPLIT_BACKEND (default c:build/libcellsplit_scalar.so). Voxel-angles/s = N^3 / seconds.
+Backend: CELLSPLIT_BACKEND (default c:build/libcellsplit.so). Voxel-angles/s = N^3 / seconds.
 """
 import argparse
 import json

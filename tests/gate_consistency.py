@@ -1,6 +1,6 @@
 """Gate 4: thread counts 1, 2, 7, 0 identical; CSR-applied == forward; CSC-applied == back;
 ROI (mask) == full with masked voxels zeroed in x (forward) / cut to the mask (back).
-Variants (scalar vs AVX etc.) are to be added."""
+CPU instruction sets and CUDA against each other: gate_cross.py."""
 import math
 import numpy as np
 from common import ncases, rand_in, script_main, apply_sparse, Case

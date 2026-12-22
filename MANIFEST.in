@@ -1,0 +1,5 @@
+include LICENSE README.md MATH.md
+include tools/build_extension.py tools/regenerate_wrapper.py tests/test_package.py
+recursive-include include *.h
+recursive-include src *.c *.h *.cu
+global-exclude *.so

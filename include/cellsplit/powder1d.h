@@ -38,7 +38,10 @@ size_t cs_powder1d_plan_len(int npix);
 int cs_powder1d_plan(int64_t *plan, size_t plan_len,
                      const float *corners, const float *centres, const uint8_t *active,
                      int npix, double x0, double dx, int nbins,
-                     int kind, int G, int GC, int W);
+                     int kind, int G, int GC, int W, int nthreads);
+
+/* shape[6] = npix, nbins, kind, G, GC, W of a plan. */
+int cs_powder1d_shape(const int64_t *plan, int64_t *shape);
 
 /* sizes[0] nnz (csc-int / CSR entries), sizes[1] run entries (csc-run-int16 data
  * length), sizes[2] bytes csc-int = 8 nnz + 4 (npix + 1), sizes[3] bytes

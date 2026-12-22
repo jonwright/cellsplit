@@ -25,6 +25,9 @@
 #undef cs_tomo2d_back
 #undef cs_tomo2d_forward_masked
 #undef cs_tomo2d_back_masked
+#ifdef CS_ISA_PREFIX      /* built into libcellsplit.so, called by src/cpu/dispatch.c */
+#include "../cpu/isa_ops.h"
+#endif
 
 #define AI static inline __attribute__((always_inline))
 typedef __m512i V;

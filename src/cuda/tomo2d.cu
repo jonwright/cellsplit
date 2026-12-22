@@ -989,6 +989,25 @@ static int grp_calc(const int64_t *plan, const Host *h)
     return g;
 }
 
+/* device allocation: out of memory is CS_ERR_SPACE, anything else (no GPU, driver) CS_ERR_DEVICE */
+template <class T> static int dalloc(T **ptr, size_t bytes)
+{
+    cudaError_t e = cudaMalloc((void **)ptr, bytes);
+    if (e == cudaSuccess) return 0;
+    cudaGetLastError();                  /* reported here: do not leave it for the next call */
+    return e == cudaErrorMemoryAllocation ? CS_ERR_SPACE : CS_ERR_DEVICE;
+}
+
+static int have_device(void)
+{
+    int n = 0;
+    if (cudaGetDeviceCount(&n) != cudaSuccess) { cudaGetLastError(); return 0; }
+    return n > 0;
+}
+
+extern "C" int cs_version(void) { return CS_VERSION; }
+extern "C" int cs_isa(void) { return have_device() ? CS_ISA_CUDA : CS_ERR_DEVICE; }
+
 extern "C" int cs_cuda_masks(const int64_t *plan, const uint8_t *vm, const uint8_t *dm, uint8_t *emask, int *box,
                              int *alist, int *klo, int *khi);
 
@@ -1010,6 +1029,8 @@ static int run(const int64_t *plan, const void *in, void *out, int fwd, const ui
     const uint8_t *mask;
     if (err) return err;
     if (in == NULL || out == NULL) return CS_ERR_ARG;
+    if (!have_device()) return CS_ERR_DEVICE;
+    cudaGetLastError();                  /* clear an error left by the caller's own CUDA use */
     mask = (const uint8_t *)(plan + plan[H_OFFM]);
     nv = (int64_t)h.n0 * h.n1;
     /* masks: the voxels taking part (plan mask and vm), their bounding box, the angles with a selected row */
@@ -1047,9 +1068,9 @@ static int run(const int64_t *plan, const void *in, void *out, int fwd, const ui
     p.n0 = h.n0; p.n1 = h.n1; p.G = h.G; p.W = h.W; p.K = h.G + 2; p.ndet = h.ndet;
     p.nangle = h.nangle; p.DW = h.DW; p.recip = UINT64_MAX / (uint64_t)h.DW; p.DW32 = (int32_t)h.DW;
     p.dws = (h.DW & (h.DW - 1)) == 0 ? __builtin_ctzll((unsigned long long)h.DW) : -1;
-    if (cudaMalloc(&dfr, sizeof(int64_t) * FSLOT * h.nangle) ||
-        cudaMalloc(&dmask, nv) || cudaMalloc(&din, sizeof(int32_t) * nin) ||
-        cudaMalloc(&dout, sizeof(int64_t) * nout)) { ret = CS_ERR_SPACE; goto done; }
+    if ((ret = dalloc(&dfr, sizeof(int64_t) * FSLOT * h.nangle)) != 0 ||
+        (ret = dalloc(&dmask, nv)) != 0 || (ret = dalloc(&din, sizeof(int32_t) * nin)) != 0 ||
+        (ret = dalloc(&dout, sizeof(int64_t) * nout)) != 0) goto done;
     cudaMemcpy(dfr, plan + plan[H_OFFF], sizeof(int64_t) * FSLOT * h.nangle, cudaMemcpyHostToDevice);
     cudaMemcpy(dmask, mask, nv, cudaMemcpyHostToDevice);
     cudaMemcpy(din, in, sizeof(int32_t) * nin, cudaMemcpyHostToDevice);
@@ -1057,7 +1078,7 @@ static int run(const int64_t *plan, const void *in, void *out, int fwd, const ui
     p.br0 = box[0]; p.br1 = box[1]; p.bc0 = box[2]; p.bc1 = box[3];
     p.nact = h.nangle; p.dm = NULL; p.alist = p.klo = p.khi = NULL;
     if (dm) {
-        if (cudaMalloc(&ddm, h.nrow) || cudaMalloc(&dlist, sizeof(int) * 3 * (size_t)h.nangle)) { ret = CS_ERR_SPACE; goto done; }
+        if ((ret = dalloc(&ddm, h.nrow)) != 0 || (ret = dalloc(&dlist, sizeof(int) * 3 * (size_t)h.nangle)) != 0) goto done;
         cudaMemcpy(ddm, dm, h.nrow, cudaMemcpyHostToDevice);
         cudaMemcpy(dlist, mlist, sizeof(int) * 3 * (size_t)h.nangle, cudaMemcpyHostToDevice);
         p.dm = ddm; p.nact = nact; p.alist = dlist; p.klo = dlist + h.nangle; p.khi = dlist + 2 * h.nangle;
@@ -1068,7 +1089,8 @@ static int run(const int64_t *plan, const void *in, void *out, int fwd, const ui
         if (nbm < 0) { ret = nbm; goto done; }
         NBT = nbm <= 2 ? 2 : (nbm <= 3 ? 3 : (nbm <= 4 ? 4 : 8));
         htab = (int32_t *)malloc(sizeof(int32_t) * 12 * NBT * h.nangle);
-        if (htab == NULL || cudaMalloc(&dtab, sizeof(int32_t) * 12 * NBT * h.nangle)) { ret = CS_ERR_SPACE; goto done; }
+        if (htab == NULL) { ret = CS_ERR_SPACE; goto done; }
+        if ((ret = dalloc(&dtab, sizeof(int32_t) * 12 * NBT * h.nangle)) != 0) goto done;
         if ((ret = cs_cuda_fast_tables(plan, NBT, htab)) != 0) goto done;
         cudaMemcpy(dtab, htab, sizeof(int32_t) * 12 * NBT * h.nangle, cudaMemcpyHostToDevice);
         p.tab = dtab;
@@ -1080,7 +1102,7 @@ static int run(const int64_t *plan, const void *in, void *out, int fwd, const ui
     cudaEventRecord(e0);
     if (fwd) {
         p.xs0 = h.n1 + 2 * FP; p.xs1 = h.n0 + 2 * FP;
-        if (cudaMalloc(&dxm, sizeof(int32_t) * (size_t)h.n0 * p.xs0) || cudaMalloc(&dxT, sizeof(int32_t) * (size_t)h.n1 * p.xs1)) { ret = CS_ERR_SPACE; goto done; }
+        if ((ret = dalloc(&dxm, sizeof(int32_t) * (size_t)h.n0 * p.xs0)) != 0 || (ret = dalloc(&dxT, sizeof(int32_t) * (size_t)h.n1 * p.xs1)) != 0) goto done;
         cudaMemset(dxm, 0, sizeof(int32_t) * (size_t)h.n0 * p.xs0); cudaMemset(dxT, 0, sizeof(int32_t) * (size_t)h.n1 * p.xs1);
         if (dm) cudaMemset(dout, 0, sizeof(int64_t) * (size_t)nout);   /* kernels skip the unselected rows */
         dim3 pb(32, 8), pg((box[3] - box[2]) / 32 + 1, (box[1] - box[0]) / 32 + 1);
@@ -1112,7 +1134,7 @@ static int run(const int64_t *plan, const void *in, void *out, int fwd, const ui
                      else { if (p.us >= 0) BK1(false, true, __VA_ARGS__) else BK1(false, false, __VA_ARGS__) } } while (0)
         dim3 bg((box[3] - box[2] + 2 * BQ) / (2 * BQ), (box[1] - box[0] + 2 * BR) / (2 * BR)), bb(BQ, BR);
         cudaMemset(dout, 0, sizeof(int64_t) * (size_t)nout);   /* the kernels write the box only */
-        if (cudaMalloc(&dyp, sizeof(int32_t) * (size_t)p.ystride * h.nangle)) { ret = CS_ERR_SPACE; goto done; }
+        if ((ret = dalloc(&dyp, sizeof(int32_t) * (size_t)p.ystride * h.nangle)) != 0) goto done;
         cudaMemset(dyp, 0, sizeof(int32_t) * (size_t)p.ystride * h.nangle);
         pad_kernel<<<(unsigned)((nin + 255) / 256), 256>>>(din, dyp, h.ndet, p.ystride, nin, ddm);
         cudaEventRecord(e2);
@@ -1148,8 +1170,8 @@ static int run(const int64_t *plan, const void *in, void *out, int fwd, const ui
     cs_cuda_last_kernel_ms = ms;      /* includes the x transpose / mask prep (forward) */
     cs_cuda_last_prep_ms = ms0;
     cudaEventDestroy(e0); cudaEventDestroy(e1); cudaEventDestroy(e2);
-    if (cudaGetLastError() != cudaSuccess) { ret = CS_ERR_ARG; goto done; }
-    cudaMemcpy(out, dout, sizeof(int64_t) * nout, cudaMemcpyDeviceToHost);
+    if (cudaGetLastError() != cudaSuccess) { ret = CS_ERR_DEVICE; goto done; }
+    if (cudaMemcpy(out, dout, sizeof(int64_t) * nout, cudaMemcpyDeviceToHost) != cudaSuccess) { cudaGetLastError(); ret = CS_ERR_DEVICE; }
 done:
     free(htab); free(mlist); free(emask); cudaFree(ddm); cudaFree(dlist); cudaFree(dtab); cudaFree(dyp); cudaFree(dxm); cudaFree(dxT); cudaFree(dfr); cudaFree(dmask); cudaFree(din); cudaFree(dout);
     return ret;

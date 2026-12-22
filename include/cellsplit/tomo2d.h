@@ -24,6 +24,11 @@
  * int64 sums cannot overflow; larger values give CS_ERR_RANGE and no output.
  * Results do not depend on nthreads (0 = implementation default).
  *
+ * Libraries: libcellsplit.so (CPU: AVX-512, AVX2 or portable code chosen at run
+ * time, src/cpu/dispatch.c) and libcellsplit_cuda.so (forward and back on the
+ * GPU). Both export these calls, the plan has the same bits in both, so a plan
+ * made by one may be used by the other, and the results are identical.
+ *
  * Return value: 0 or a negative CS_ERR_* code.
  */
 #ifndef CELLSPLIT_TOMO2D_H
@@ -47,10 +52,30 @@
 #define CS_ERR_UNSUPPORTED (-4) /* valid, but not supported by this build
                                  (e.g. a GPU path's 32-bit position limits);
                                  never silently run elsewhere */
+#define CS_ERR_DEVICE (-5)    /* no usable GPU, or the CUDA runtime reported an error;
+                                 the output is not valid */
+
+#define CS_VERSION 100        /* 100 * major + minor of this API (1.00) */
+
+/* values of cs_isa */
+#define CS_ISA_SCALAR 0
+#define CS_ISA_AVX2 1
+#define CS_ISA_AVX512 2       /* F, BW, VL, DQ and VNNI */
+#define CS_ISA_CUDA 100
 
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+/* CS_VERSION of the library (compare with the header's). */
+int cs_version(void);
+
+/* The code forward and back run on: CS_ISA_*. CPU library: the best the CPU
+ * has, or what the environment variable CELLSPLIT_ISA (scalar, avx2, avx512;
+ * read at every call) asks for: CS_ERR_UNSUPPORTED if this CPU or build does
+ * not have it, CS_ERR_ARG if the name is unknown, and forward / back then
+ * return the same code. CUDA library: CS_ISA_CUDA, or CS_ERR_DEVICE without a GPU. */
+int cs_isa(void);
 
 /* Number of int64 needed for a plan. nangle = number of distinct angles
  * (grid) or nframe (frames); nrow = rows of the matrix. */
@@ -76,6 +101,9 @@ int cs_tomo2d_plan_frames_q(int64_t *plan, size_t plan_len,
                             int n0, int n1, const uint8_t *mask,
                             const int64_t *Cq, const int64_t *Sq, const double *dty, int nframe,
                             double width, int kind, int G, int W);
+
+/* shape[8] = n0, n1, nrow, nangle, ndet, kind, G, W of a plan (ndet = 1 for frames). */
+int cs_tomo2d_shape(const int64_t *plan, int64_t *shape);
 
 /* bounds[0]: max |x| for forward = 2^(62-W) / nactive - 1 (nactive = voxels
  * in the mask, at least 1), bounds[1]: max |y| for back = 2^(62-W) / nrow - 1;

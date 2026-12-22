@@ -1,6 +1,6 @@
 # Picking up again
 
-State on 2026-10-29 (commit after eea396d). Read this first, then
+State on 2026-12-22. Read this first, then
 DEVELOP.md (rules, gates, roles, precision tiers, "no atomics", why stored
 matrices lose), TUNING.md (every measured round, rounds 1-17) and MATH.md.
 
@@ -14,12 +14,11 @@ matrices lose), TUNING.md (every measured round, rounds 1-17) and MATH.md.
   int32, W <= 14), `fixed_powder1d.py` (1D powder, bslz4_to_sparse layouts).
 - C API: `include/cellsplit/tomo2d.h` (plans, forward/back, masked
   forward/back, CSR/CSC export, sizes, lost) and `powder1d.h`.
-- Libraries (`make all cuda powder`): scalar, scalar_inc (portable reference
-  and shared plan code), scalar_bf, simd, avx2, avx512 (fastest CPU; int16
-  VNNI path), cuda (L40S tuned), powder. Parked experiments in `attic/`.
-- Gates: `make check` (all CPU libraries), `make check-cuda`,
-  `python3 tests/gate_powder.py`; add `--full` for larger sizes. Read the
-  `backend:` line of every run.
+- Code (`make`): scalar_inc (portable reference and shared plan code), avx2,
+  avx512 (fastest CPU; int16 VNNI path), powder, cuda (L40S tuned), cpu (the
+  dispatcher), python. Parked experiments in `attic/`.
+- Gates: `make -j6 check`, `make check-cpu` without a GPU, `FULL=--full` for
+  larger sizes. Read the `backend:` line of every run.
 
 ## Results worth remembering (details in TUNING.md)
 
@@ -35,26 +34,33 @@ matrices lose), TUNING.md (every measured round, rounds 1-17) and MATH.md.
   trip done).
 - Masked operators (grain ROI): 9-650x faster than the full operator.
 
-## Next steps (agreed direction, not started)
+## Python package (branch python-package, 2026-12-22)
 
-Decisions needed from the user before starting (asked, not yet answered):
-1. Retire scalar, scalar_bf, simd to attic/ (keep scalar_inc, avx2, avx512,
-   cuda)?
-2. Python package / module name (`cellsplit`?).
-3. Python layer: integers only (as the C API), or also float arrays with an
-   explicit scale?
+Decided by the user: scalar, scalar_bf and simd retired to attic/; the package
+is `cellsplit`; integers only, with floats through an explicit scale
+(`quantize`, `Plan.to_float`); C and CUDA both in the first version, with
+cross checks that they match.
 
-Then:
-1. One CPU library with runtime dispatch (avx512 / avx2 / scalar_inc),
-   CELLSPLIT_ISA override; CUDA a separate library loaded only with a GPU.
-2. API clean-up: naming, nthreads everywhere (cs_powder1d_plan lacks it),
-   error codes, a version query; keep calls C89-shaped.
-3. c2py23 wrappers as in ../bslz4_to_sparse-dev (spec block in the C file,
-   generated wrapper, c2py_loader.py; its ctypes/fatbin CUDA loader in
-   src/cuda). A thin Python layer (plan objects, numpy in/out). Run the
-   existing gates through the wrappers as a third backend.
-4. Packaging (pyproject/setup like bslz4_to_sparse) and README (API,
-   precision tiers, measured speeds).
+- `tools/build_extension.py` builds libcellsplit.so (src/cpu/dispatch.c picks
+  avx512 / avx2 / scalar_inc at run time, CELLSPLIT_ISA), libcellsplit_cuda.so
+  and the two c2py23 modules from the same objects.
+- `src/python/glue.c` holds the c2py23 spec and the buffer length checks;
+  `tools/regenerate_wrapper.py` makes the two wrappers from it (c2py23 0.6.1).
+- A plan has the same bytes in both libraries, so one Plan runs on either.
+- `tests/gate_cross.py`: scalar == avx2 == avx512 == cuda; no GPU or a declined
+  plan is a failure. `tests/test_package.py`: the Python layer, 2.7 and 3.
+- API: cs_version, cs_isa, cs_tomo2d_shape, cs_powder1d_shape, CS_ERR_DEVICE;
+  cs_powder1d_plan takes nthreads.
+
+Known slow case, measured 2026-12-22: CPU forward on frames plans (fwd_ok in
+src/avx2 and src/avx512 needs a grid) falls back to scalar_inc on one thread for
+strip, line, joseph and nearest. 320 x 256 voxels, 1400 frames: strip 240 ms on
+any thread count, strip_fast 24 ms on 8 threads, CUDA 0.7 ms. back is vectorised
+and threaded. This is the pencil-beam scan, so worth fixing first.
+
+To do: wheels for other machines (manylinux container, CI), device arrays (each
+CUDA call copies its input and output between host and GPU), aarch64 / ppc64le
+(portable code only, untested).
 
 Open technical items (lower priority):
 - CUDA forward speed vs ASTRA (fine bins; strip_fast forward at coarse bins

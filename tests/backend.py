@@ -1,7 +1,8 @@
 """Backends exposing the cs_tomo2d_* API with numpy arrays.
 
-CELLSPLIT_BACKEND = 'oracle' | 'c:<path to .so>' (default c:build/libcellsplit_scalar.so,
-relative to the repo root). Methods return Python/numpy values and raise CSError on a
+CELLSPLIT_BACKEND = 'oracle' | 'c:<path to .so>' (default c:build/libcellsplit.so,
+relative to the repo root) | 'py:cpu' | 'py:cuda' (the c2py23 modules of the cellsplit
+package). The name printed ends with the code that runs, [avx512] ... Methods return Python/numpy values and raise CSError on a
 nonzero return code; the *_rc methods mirror the C calls (write into a given buffer,
 return the code).
 """
@@ -14,13 +15,15 @@ import numpy as np
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 sys.path.insert(0, os.path.join(ROOT, "oracle"))
+sys.path.insert(0, ROOT)                          # the cellsplit package
 import fixed_tomo2d as O  # noqa: E402
 
 CS_STRIP, CS_LINE, CS_NEAREST, CS_JOSEPH, CS_STRIP_FAST = 0, 1, 2, 3, 4
 CS_ERR_ARG, CS_ERR_SPACE, CS_ERR_RANGE = -1, -2, -3
 KINDS = (O.STRIP, O.LINE, O.NEAREST, O.JOSEPH, O.STRIP_FAST)
 KIND_NAMES = ("strip", "line", "nearest", "joseph", "strip_fast")
-DEFAULT = "c:build/libcellsplit_scalar.so"
+DEFAULT = "c:build/libcellsplit.so"
+ISA_NAMES = {0: "scalar", 1: "avx2", 2: "avx512", 100: "cuda"}
 
 
 class CSError(Exception):
@@ -112,8 +115,10 @@ def _P(a, ct):
 
 class CBackend(Backend):
     def __init__(self, path):
-        self.name = "c:" + path
         L = self.lib = ctypes.CDLL(path)
+        self.name = "c:" + path
+        if hasattr(L, "cs_isa"):        # not in the single-variant libraries
+            self.name += " [%s]" % ISA_NAMES.get(L.cs_isa(), "error %d" % L.cs_isa())
         c_int, c_dbl, c_sz = ctypes.c_int, ctypes.c_double, ctypes.c_size_t
         P, i64, i32, u32, u8 = (ctypes.POINTER, ctypes.c_int64, ctypes.c_int32,
                                 ctypes.c_uint32, ctypes.c_uint8)
@@ -228,6 +233,77 @@ class CBackend(Backend):
 
     def csc_rc(self, plan, indptr, indices, data, nnz, nthreads):
         return self._sp("csc", plan, indptr, indices, data, nnz, nthreads)
+
+
+# ----------------------------------------------- the package's native modules
+class PyBackend(Backend):
+    """The c2py23 modules, through the same calls as the cellsplit package."""
+
+    def __init__(self, which):
+        from cellsplit._native import native
+        self.m = native(which)
+        self.name = "py:%s [%s]" % (which, ISA_NAMES.get(self.m.isa(), "error %d" % self.m.isa()))
+
+    @staticmethod
+    def _m(m):
+        return np.zeros(0, np.uint8) if m is None else np.ascontiguousarray(m, np.uint8).reshape(-1)
+
+    def _new(self, n0, n1, mask, nangle, nrow, kind, G, W, grid, call):
+        p = Plan(n0, n1, mask, kind, G, W, nrow, nangle, grid)
+        n = np.zeros(1, np.int64)
+        _chk(self.m.plan_len(n0, n1, nangle, nrow, n), "plan_len")
+        p.buf = np.zeros(int(n[0]), np.int64)
+        _chk(call(p.buf, self._m(p.mask)), "plan")
+        return p
+
+    def plan_grid(self, n0, n1, mask, theta, ndet, det_width, kind, G, W):
+        th = np.ascontiguousarray(theta, np.float64)
+        return self._new(n0, n1, mask, len(th), len(th) * ndet, kind, G, W, True, lambda b, m: self.m.plan_grid(
+            b, n0, n1, m, th, ndet, float(det_width), kind, G, W))
+
+    def plan_frames(self, n0, n1, mask, theta, dty, width, kind, G, W):
+        th, dt = np.ascontiguousarray(theta, np.float64), np.ascontiguousarray(dty, np.float64)
+        return self._new(n0, n1, mask, len(th), len(th), kind, G, W, False, lambda b, m: self.m.plan_frames(
+            b, n0, n1, m, th, dt, float(width), kind, G, W))
+
+    def plan_frames_q(self, n0, n1, mask, Cq, Sq, dty, width, kind, G, W):
+        c, s = np.ascontiguousarray(Cq, np.int64), np.ascontiguousarray(Sq, np.int64)
+        dt = np.ascontiguousarray(dty, np.float64)
+        return self._new(n0, n1, mask, len(c), len(c), kind, G, W, False, lambda b, m: self.m.plan_frames_q(
+            b, n0, n1, m, c, s, dt, float(width), kind, G, W))
+
+    def bounds_rc(self, plan, b):
+        return self.m.bounds(plan.buf, b)
+
+    def forward_rc(self, plan, x, y, nthreads):
+        return self.fwd_masked_rc(plan, x, None, None, y, nthreads)
+
+    def back_rc(self, plan, y, x, nthreads):
+        return self.back_masked_rc(plan, y, None, None, x, nthreads)
+
+    def fwd_masked_rc(self, plan, x, vmask, dmask, y, nthreads):
+        return self.m.forward(plan.buf, np.ascontiguousarray(x, np.int32), self._m(vmask), self._m(dmask), y, nthreads)
+
+    def back_masked_rc(self, plan, y, vmask, dmask, x, nthreads):
+        return self.m.back(plan.buf, np.ascontiguousarray(y, np.int32), self._m(vmask), self._m(dmask), x, nthreads)
+
+    def lost_rc(self, plan, out, nthreads):
+        return self.m.lost(plan.buf, out, nthreads)
+
+    def sizes_rc(self, plan, out, nthreads):
+        return self.m.sizes(plan.buf, out, nthreads)
+
+    def nnz_rc(self, plan, n, nthreads):
+        s = np.zeros(5, np.int64)
+        rc = self.m.sizes(plan.buf, s, nthreads)
+        n[0] = s[0]
+        return rc
+
+    def csr_rc(self, plan, indptr, indices, data, nnz, nthreads):
+        return self.m.csr(plan.buf, indptr, indices, data, nthreads)
+
+    def csc_rc(self, plan, indptr, indices, data, nnz, nthreads):
+        return self.m.csc(plan.buf, indptr, indices, data, nthreads)
 
 
 # ------------------------------------------------------------ oracle backend
@@ -378,6 +454,8 @@ def get_backend(spec=None):
     spec = spec or os.environ.get("CELLSPLIT_BACKEND", DEFAULT)
     if spec == "oracle":
         return OracleBackend()
+    if spec.startswith("py:"):
+        return PyBackend(spec[3:])
     if spec.startswith("c:"):
         path = spec[2:]
         if not os.path.isabs(path):

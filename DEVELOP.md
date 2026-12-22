@@ -34,9 +34,13 @@ smallest input that shows it.
    (bounds in MATH.md 4b, measured, not tuned).
 
 Read the "backend:" line of every gate run: an environment variable that did
-not reach the process silently tests the default (scalar) library instead
+not reach the process silently tests the default (CPU) library instead
 (it happened: a CUDA bug "passed" that way). Use `make check` /
-`make check-cuda`, which set the backend on the same command line.
+`make check-cuda`, which set the backend on the same command line. The name in
+brackets, e.g. `[avx2]`, is what the library itself reports (cs_isa).
+
+7. `cross` (tests/gate_cross.py): scalar == avx2 == avx512 == cuda on larger
+   problems than the oracle can do, with the plan of either library on all.
 
 The C variants are compared with the oracle through a ctypes shim. The oracle
 is slow, so gates 1-2 use small problems; gates 3-4 compare variants to the

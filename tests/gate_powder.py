@@ -1,6 +1,6 @@
 """Gate 8: powder 1D (include/cellsplit/powder1d.h) == oracle/fixed_powder1d.py:
 csc-int, csc-run-int16, csc-nosplit, CSR, lost and sizes, entry by entry.
-Library: CELLSPLIT_POWDER (default build/libcellsplit_powder.so); skipped if absent."""
+Library: CELLSPLIT_POWDER (default build/libcellsplit.so); skipped if absent."""
 import ctypes
 import math
 import os
@@ -14,7 +14,7 @@ CS_SPLIT, CS_NOSPLIT = 0, 1
 
 
 def lib():
-    path = os.environ.get("CELLSPLIT_POWDER", os.path.join(ROOT, "build", "libcellsplit_powder.so"))
+    path = os.environ.get("CELLSPLIT_POWDER", os.path.join(ROOT, "build", "libcellsplit.so"))
     if not os.path.exists(path):
         raise Skip("no powder library at %s" % path)
     L = ctypes.CDLL(path)
@@ -23,7 +23,7 @@ def lib():
     L.cs_powder1d_plan_len.argtypes = [ctypes.c_int]
     L.cs_powder1d_plan.argtypes = [i64p, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
                                    ctypes.c_int, ctypes.c_double, ctypes.c_double, ctypes.c_int,
-                                   ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int]
+                                   ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int]
     for n in ("sizes", "csc_int", "csc_run16", "csc_nosplit", "csr", "lost"):
         getattr(L, "cs_powder1d_" + n).restype = ctypes.c_int
     return L
@@ -69,7 +69,7 @@ def check_one(L, name, corners, centres, x0, dx, nbins, kind, G, GC, W, active):
     npix = len(corners)
     plan = np.zeros(L.cs_powder1d_plan_len(npix), np.int64)
     rc_ok(L.cs_powder1d_plan(p64(plan), plan.size, ptr(corners), ptr(centres), ptr(active), npix,
-                             x0, dx, nbins, kind, G, GC, W), "plan")
+                             x0, dx, nbins, kind, G, GC, W, 2), "plan")
     act = np.ones(npix, bool) if active is None else active != 0
     ent, lost = [], []
     for i in range(npix):

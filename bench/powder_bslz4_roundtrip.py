@@ -28,12 +28,12 @@ vp = ctypes.c_void_p
 
 
 def lib():
-    L = ctypes.CDLL(os.path.join(ROOT, "build", "libcellsplit_powder.so"))
+    L = ctypes.CDLL(os.path.join(ROOT, "build", "libcellsplit.so"))
     L.cs_powder1d_plan_len.restype = ctypes.c_size_t
     L.cs_powder1d_plan_len.argtypes = [ctypes.c_int]
     L.cs_powder1d_plan.argtypes = [vp, ctypes.c_size_t, vp, vp, vp, ctypes.c_int, ctypes.c_double,
                                    ctypes.c_double, ctypes.c_int, ctypes.c_int, ctypes.c_int,
-                                   ctypes.c_int, ctypes.c_int]
+                                   ctypes.c_int, ctypes.c_int, ctypes.c_int]
     return L
 
 
@@ -46,7 +46,7 @@ def build(L, corners, x0, dx, nbins, G=24, GC=24, W=24, nthreads=0, run16=False,
     npix = len(corners)
     t = [time.perf_counter()]
     plan = np.zeros(L.cs_powder1d_plan_len(npix), np.int64)
-    rc = L.cs_powder1d_plan(ptr(plan), plan.size, ptr(corners), None, None, npix, x0, dx, nbins, 0, G, GC, W)
+    rc = L.cs_powder1d_plan(ptr(plan), plan.size, ptr(corners), None, None, npix, x0, dx, nbins, 0, G, GC, W, nthreads)
     assert rc == 0, rc
     t.append(time.perf_counter())
     sizes = np.zeros(5, np.int64)

@@ -139,8 +139,9 @@ done:
 int cs_powder1d_plan(int64_t *plan, size_t plan_len,
                      const float *corners, const float *centres, const uint8_t *active,
                      int npix, double x0, double dx, int nbins,
-                     int kind, int G, int GC, int W)
+                     int kind, int G, int GC, int W, int nthreads)
 {
+    int nt = nthr(nthreads);
     int64_t i, bad = 0;
     if (!plan || npix < 0 || nbins < 0 || (kind != CS_SPLIT && kind != CS_NOSPLIT) ||
         G < 8 || G > 30 || GC < 8 || GC > 30 || W < 8 || W > 30 || !(dx > 0) || !isfinite(x0))
@@ -149,7 +150,7 @@ int cs_powder1d_plan(int64_t *plan, size_t plan_len,
     if (plan_len < cs_powder1d_plan_len(npix)) return CS_ERR_SPACE;
     plan[0] = MAGIC; plan[1] = npix; plan[2] = nbins; plan[3] = kind;
     plan[4] = G; plan[5] = GC; plan[6] = W; plan[7] = 0;
-#pragma omp parallel for reduction(|:bad) schedule(static)
+#pragma omp parallel for num_threads(nt) reduction(|:bad) schedule(static)
     for (i = 0; i < npix; i++) {
         int64_t *r = plan + HDR + PW * i;
         int64_t X[4], Y[4];
@@ -190,6 +191,14 @@ int cs_powder1d_plan(int64_t *plan, size_t plan_len,
         }
     }
     return bad ? CS_ERR_RANGE : 0;
+}
+
+int cs_powder1d_shape(const int64_t *plan, int64_t *shape)
+{
+    int i;
+    if (!plan || plan[0] != MAGIC || !shape) return CS_ERR_ARG;
+    for (i = 0; i < 6; i++) shape[i] = plan[1 + i];
+    return 0;
 }
 
 /* counts per pixel into cnt (uint32); first bin to first (may be NULL); runs: count the run length */

@@ -2,7 +2,7 @@
 
   python3 bench/powder_packed.py
 
-Needs build/libcellsplit_powder.so (make powder) and build/libcellsplit_powder_dot.so
+Needs build/libcellsplit.so (make) and build/libcellsplit_powder_dot.so
 (make powder_dot). Weights are W = 15 (uint16 layout). Reference: numpy int64 M @ frame with M
 from csc-int arrays of the same plan. Both kernels must equal it, at 1 and 48 threads.
 Pilatus100k (200 bins) and Eiger2_CdTe_4M (200 and 2000 bins; the 2000-bin edges are the
